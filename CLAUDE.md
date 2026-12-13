@@ -74,4 +74,4 @@ _Add a brief overview of your project architecture_
 
 ## Conventions & Patterns
 
-_Add your project-specific conventions here_
+- **Git policy:** Solo-maintained repository (single admin, no other collaborators). Always commit completed changes when finishing work rather than leaving edits uncommitted.
