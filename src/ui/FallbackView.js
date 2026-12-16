@@ -239,8 +239,13 @@ export function createFallbackView({
     }
   }
 
-  function releaseEntryMedia(item, { revokeVault = false } = {}) {
-    if (item.state === 'idle' && !revokeVault) return;
+  function releaseEntryMedia(item, { revokeVault = false, forceClear = false } = {}) {
+    if (item.state === 'idle' && !revokeVault && !forceClear) return;
+    // Never wipe src/buffer of persistent native <video> elements during scrolling — only pause them!
+    if (!forceClear && item.scene.isNativeMedia && item.scene.mediaType === 'video') {
+      item.mediaEl.pause();
+      return;
+    }
     item.gen++;
     item.state = 'idle';
     item.userPaused = false;
@@ -476,54 +481,68 @@ export function createFallbackView({
   const startIndex = Math.max(0, Math.min(Math.max(0, entries.length - 1), initialSceneIndex));
   if (entries.length > 0) {
     syncProgressiveWindow(startIndex);
-    // Quietly pre-decrypt upcoming photos and ALL streaming video chunks in reading order
-    // (1 at a time via MediaVault's global scheduler, always yielding to visible/streaming loads).
-    setTimeout(async () => {
-      const order = [];
-      for (let i = startIndex; i < entries.length; i++) order.push(i);
-      for (let i = startIndex - 1; i >= 0; i--) order.push(i);
-
-      for (const idx of order) {
-        if (destroyed) break;
-        const sc = entries[idx].scene;
-        try {
-          if (sc.isNativeMedia) {
-            if (sc.mediaType === 'video' && sc.prewarmNativeVideo && !entries[idx].mediaEl.src) {
-              await sc.prewarmNativeVideo();
-            } else if (sc.mediaType !== 'video' && sc.mediaUrl && !entries[idx].mediaEl.src) {
-              await new Promise((resolve) => {
-                const img = new Image();
-                img.decoding = 'async';
-                img.onload = resolve;
-                img.onerror = resolve;
-                img.src = sc.mediaUrl;
-              });
-            }
-            await new Promise((r) => setTimeout(r, 60));
-            continue;
-          }
-          if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
-          if (destroyed) break;
-          if (sc.mediaType === 'video' && sc.hasPoster && sc.loadPosterUrl) {
-            await sc.loadPosterUrl({ priority: 'low' });
-          } else if (sc.mediaType !== 'video') {
-            await sc.loadMediaUrl({ priority: 'low' });
-          }
-          if (sc.mediaType === 'video' && sc.stream && sc.loadStreamChunk) {
-            for (let c = 0; c < sc.stream.chunks.length && !destroyed; c++) {
-              if (sc.hasCachedStreamChunk?.(c)) continue;
-              if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
-              if (destroyed) break;
-              await sc.loadStreamChunk(c, { priority: 'low' });
-              await new Promise((r) => setTimeout(r, 60));
-            }
-          }
-        } catch {
-          // Retry lazily when scrolled into view
+    const isNative = Boolean(entries[0].scene.isNativeMedia);
+    if (isNative) {
+      // Preload native <video preload="auto"> elements sequentially (Video 1 -> 2 -> 3)
+      // directly in the browser's C++ media engine (never competing JS fetch()).
+      const videoEntries = entries.filter((e) => e.scene.mediaType === 'video');
+      let vIdx = 0;
+      const kickNext2DVideo = () => {
+        if (destroyed || vIdx >= videoEntries.length) return;
+        const item = videoEntries[vIdx++];
+        if (item.state === 'idle') {
+          loadEntryMedia(item, { priority: 'low' });
         }
-        await new Promise((r) => setTimeout(r, 60));
-      }
-    }, 450);
+        const vid = item.mediaEl;
+        let advanced = false;
+        const advance = () => {
+          if (advanced || destroyed) return;
+          advanced = true;
+          kickNext2DVideo();
+        };
+        if (vid.readyState >= 4) {
+          advance();
+        } else {
+          vid.addEventListener('canplaythrough', advance, { once: true });
+          vid.addEventListener('error', advance, { once: true });
+          setTimeout(advance, 18000);
+        }
+      };
+      setTimeout(kickNext2DVideo, 700);
+    } else {
+      // Encrypted mode: quietly pre-decrypt upcoming photos and ALL streaming video chunks
+      setTimeout(async () => {
+        const order = [];
+        for (let i = startIndex; i < entries.length; i++) order.push(i);
+        for (let i = startIndex - 1; i >= 0; i--) order.push(i);
+
+        for (const idx of order) {
+          if (destroyed) break;
+          const sc = entries[idx].scene;
+          try {
+            if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
+            if (destroyed) break;
+            if (sc.mediaType === 'video' && sc.hasPoster && sc.loadPosterUrl) {
+              await sc.loadPosterUrl({ priority: 'low' });
+            } else if (sc.mediaType !== 'video') {
+              await sc.loadMediaUrl({ priority: 'low' });
+            }
+            if (sc.mediaType === 'video' && sc.stream && sc.loadStreamChunk) {
+              for (let c = 0; c < sc.stream.chunks.length && !destroyed; c++) {
+                if (sc.hasCachedStreamChunk?.(c)) continue;
+                if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
+                if (destroyed) break;
+                await sc.loadStreamChunk(c, { priority: 'low' });
+                await new Promise((r) => setTimeout(r, 60));
+              }
+            }
+          } catch {
+            // Retry lazily when scrolled into view
+          }
+          await new Promise((r) => setTimeout(r, 60));
+        }
+      }, 450);
+    }
   }
 
   const footer = document.createElement('footer');
@@ -567,7 +586,7 @@ export function createFallbackView({
       for (const item of entries) {
         // Keep decrypted blobs & stream chunks warm in MediaVault RAM across 2D <-> 3D toggles;
         // full vault wipe & Blob revocation happens on pagehide/beforeunload.
-        releaseEntryMedia(item, { revokeVault: false });
+        releaseEntryMedia(item, { revokeVault: false, forceClear: true });
       }
       root.remove();
     },

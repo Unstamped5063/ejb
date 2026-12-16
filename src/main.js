@@ -124,6 +124,9 @@ function init() {
           // Proceed cleanly even if Scene 1 takes longer to decode
         }
       }
+      if (mediaOverlay && mediaOverlay.setScenes) {
+        mediaOverlay.setScenes(manifest.scenes);
+      }
       engine.beginUnlockSwoop({ instant, initialSceneIndex: resumeIndex });
     } else {
       const resumeIndex = instant ? currentSceneIndex : 0;

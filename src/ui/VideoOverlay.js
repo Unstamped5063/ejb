@@ -45,7 +45,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   `;
 
   const frame = layer.querySelector('.projected-media-frame');
-  const video = layer.querySelector('.projected-video');
+  const sharedVideo = layer.querySelector('.projected-video');
   const fallbackImg = layer.querySelector('.projected-fallback-img');
   const decryptingPill = layer.querySelector('.video-decrypting-pill');
   const decryptingLabel = layer.querySelector('.video-decrypting-label');
@@ -58,6 +58,12 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   const progressFill = layer.querySelector('.video-progress-fill');
 
   const isTouchDevice = () => window.matchMedia('(pointer: coarse)').matches;
+
+  let activeVideo = sharedVideo;
+  const nativePool = new Map(); // sceneId -> { video, scene, srcAttached, preloadDone }
+  let nativePreloadQueue = [];
+  let nativePreloadTimer = null;
+  let nativePreloadAdvanceTimer = null;
 
   let currentSceneId = null;
   let currentSceneRef = null;
@@ -95,9 +101,12 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   }
 
   const onViewportResize = () => {
+    for (const entry of nativePool.values()) {
+      applyObjectPosition(entry.video, entry.scene.objectPosition);
+    }
     if (!currentSceneRef) return;
     if (currentMode === 'video') {
-      applyObjectPosition(video, currentSceneRef.objectPosition);
+      applyObjectPosition(activeVideo, currentSceneRef.objectPosition);
     } else if (currentMode === 'image') {
       applyObjectPosition(fallbackImg, currentSceneRef.objectPosition);
     }
@@ -106,7 +115,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   window.addEventListener('orientationchange', onViewportResize, { passive: true });
 
   function syncSoundUi() {
-    const isUnmuted = !video.muted;
+    const isUnmuted = !activeVideo.muted;
     soundPill.classList.toggle('is-unmuted', isUnmuted);
     soundLabel.textContent = isUnmuted ? 'Sound on' : 'Tap for sound';
     soundPill.setAttribute('aria-pressed', String(isUnmuted));
@@ -135,65 +144,127 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
   soundPill.addEventListener('click', (e) => {
     e.stopPropagation();
-    userPrefersSound = video.muted;
+    const vid = activeVideo;
+    userPrefersSound = vid.muted;
     if (userPrefersSound) {
       userUnlockedAudio = true;
     }
-    video.muted = !userPrefersSound;
-    if (!video.muted) {
-      video.volume = 1;
+    vid.muted = !userPrefersSound;
+    if (!vid.muted) {
+      vid.volume = 1;
     }
     syncSoundUi();
     // Always invoke play() synchronously inside the tap gesture so iOS Safari
     // reliably attaches the audio session even if unmuting paused playback.
-    if (video.dataset.srcUrl) {
+    if (vid.dataset.srcUrl) {
       userPaused = false;
       showPlayPrompt(false);
-      video.play().then(() => syncSoundUi()).catch(() => {});
+      vid.play().then(() => syncSoundUi()).catch(() => {});
     }
   });
 
-  video.addEventListener('click', () => {
-    if (!video.dataset.srcUrl) return;
-    if (video.paused) {
-      userPaused = false;
-      showPlayPrompt(false);
-      // Tapping a play-prompted video on mobile also unlocks sound gracefully
-      if (currentSceneRef?.hasAudio && userPrefersSound) {
-        userUnlockedAudio = true;
-        video.muted = false;
-        video.volume = 1;
-        syncSoundUi();
+  function wireVideoEvents(vid, boundScene = null) {
+    vid.addEventListener('click', () => {
+      if (vid !== activeVideo || !vid.dataset.srcUrl) return;
+      if (vid.paused) {
+        userPaused = false;
+        showPlayPrompt(false);
+        // Tapping a play-prompted video on mobile also unlocks sound gracefully
+        if (currentSceneRef?.hasAudio && userPrefersSound) {
+          userUnlockedAudio = true;
+          vid.muted = false;
+          vid.volume = 1;
+          syncSoundUi();
+        }
+        vid.play().then(() => syncSoundUi()).catch(() => {
+          vid.muted = true;
+          syncSoundUi();
+          vid.play().catch(() => {});
+        });
+        flashTapIndicator('▶');
+      } else {
+        userPaused = true;
+        vid.pause();
+        flashTapIndicator('❚❚');
       }
-      video.play().then(() => syncSoundUi()).catch(() => {
-        video.muted = true;
-        syncSoundUi();
-        video.play().catch(() => {});
-      });
-      flashTapIndicator('▶');
-    } else {
-      userPaused = true;
-      video.pause();
-      flashTapIndicator('❚❚');
-    }
-  });
+    });
 
-  video.addEventListener('loadedmetadata', () => {
-    diagLog(`VID #${currentSceneId} meta ${video.videoWidth}x${video.videoHeight} rs=${video.readyState}`);
-    if (video.videoWidth > 0 && video.videoHeight > 0) {
-      codecNotice.classList.remove('is-visible');
-      if (activePortalRef) {
-        activePortalRef.mediaAspect = video.videoWidth / video.videoHeight;
-        if (onAspectUpdated) onAspectUpdated(activePortalRef);
+    vid.addEventListener('loadedmetadata', () => {
+      const sid = boundScene ? boundScene.id : currentSceneId;
+      diagLog(`VID #${sid} meta ${vid.videoWidth}x${vid.videoHeight} rs=${vid.readyState}`);
+      if (vid !== activeVideo) return;
+      if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+        codecNotice.classList.remove('is-visible');
+        if (activePortalRef) {
+          activePortalRef.mediaAspect = vid.videoWidth / vid.videoHeight;
+          if (onAspectUpdated) onAspectUpdated(activePortalRef);
+        }
+      } else {
+        decryptingPill.classList.remove('is-visible');
+        codecNotice.classList.add('is-visible');
       }
-    } else {
+    });
+
+    const markReady = () => {
+      if (vid !== activeVideo) return;
+      if (vid.readyState >= 2 && vid.videoWidth > 0) {
+        clearTimeout(pillDelayTimer);
+        mediaHasFrame = true;
+        frame.classList.remove('is-loading-blob');
+        decryptingPill.classList.remove('is-visible');
+        if (currentSceneRef?.hasAudio) {
+          controlsBar.style.display = 'flex';
+        }
+      }
+    };
+    vid.addEventListener('loadeddata', markReady);
+    vid.addEventListener('canplay', markReady);
+
+    vid.addEventListener('playing', () => {
+      if (vid !== activeVideo) return;
+      diagLog(`VID #${currentSceneId} playing muted=${vid.muted}`);
+      clearTimeout(pillDelayTimer);
+      mediaHasFrame = true;
+      showPlayPrompt(false);
+      frame.classList.remove('is-loading-blob');
       decryptingPill.classList.remove('is-visible');
-      codecNotice.classList.add('is-visible');
-    }
-  });
+    });
 
-  const markVideoFrameReady = () => {
-    if (video.readyState >= 2 && video.videoWidth > 0) {
+    vid.addEventListener('waiting', () => {
+      if (vid !== activeVideo) return;
+      if (currentMode === 'video' && isOverlayVisible) {
+        const bufEnd = vid.buffered.length > 0 ? vid.buffered.end(vid.buffered.length - 1).toFixed(1) : '0';
+        diagLog(`VID #${currentSceneId} waiting t=${vid.currentTime.toFixed(1)} buf=${bufEnd}`);
+      }
+    });
+
+    vid.addEventListener('error', () => {
+      const sid = boundScene ? boundScene.id : currentSceneId;
+      diagLog(`VID #${sid} ERR code=${vid.error?.code || '?'} ${vid.error?.message || ''}`);
+      if (vid !== activeVideo) return;
+      clearTimeout(pillDelayTimer);
+      frame.classList.remove('is-loading-blob');
+      decryptingPill.classList.remove('is-visible');
+      showPlayPrompt(false);
+      mediaHasFrame = false;
+      if (currentMode === 'video' && vid.dataset.srcUrl) {
+        codecNotice.classList.add('is-visible');
+      }
+    });
+
+    vid.addEventListener('timeupdate', () => {
+      if (vid !== activeVideo) return;
+      if (vid.duration > 0) {
+        const pct = (vid.currentTime / vid.duration) * 100;
+        progressFill.style.width = `${pct.toFixed(2)}%`;
+      }
+    });
+  }
+
+  wireVideoEvents(sharedVideo, null);
+
+  function markVideoFrameReady() {
+    if (activeVideo.readyState >= 2 && activeVideo.videoWidth > 0) {
       clearTimeout(pillDelayTimer);
       mediaHasFrame = true;
       frame.classList.remove('is-loading-blob');
@@ -202,36 +273,126 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
         controlsBar.style.display = 'flex';
       }
     }
-  };
-  video.addEventListener('loadeddata', markVideoFrameReady);
-  video.addEventListener('canplay', markVideoFrameReady);
-  video.addEventListener('playing', () => {
-    diagLog(`VID #${currentSceneId} playing muted=${video.muted}`);
-    clearTimeout(pillDelayTimer);
-    mediaHasFrame = true;
-    showPlayPrompt(false);
-    frame.classList.remove('is-loading-blob');
-    decryptingPill.classList.remove('is-visible');
-  });
+  }
 
-  video.addEventListener('waiting', () => {
-    if (currentMode === 'video' && isOverlayVisible) {
-      const bufEnd = video.buffered.length > 0 ? video.buffered.end(video.buffered.length - 1).toFixed(1) : '0';
-      diagLog(`VID #${currentSceneId} waiting t=${video.currentTime.toFixed(1)} buf=${bufEnd}`);
-    }
-  });
+  function attachNativeEntrySrc(entry) {
+    if (!entry || entry.srcAttached) return;
+    entry.srcAttached = true;
+    entry.video.dataset.srcUrl = entry.scene.mediaUrl;
+    entry.video.src = entry.scene.mediaUrl;
+    entry.video.load();
+    diagLog(`NAT-PRELOAD #${entry.scene.id}`);
+  }
 
-  video.addEventListener('error', () => {
-    diagLog(`VID #${currentSceneId} ERR code=${video.error?.code || '?'} ${video.error?.message || ''}`);
-    clearTimeout(pillDelayTimer);
-    frame.classList.remove('is-loading-blob');
-    decryptingPill.classList.remove('is-visible');
-    showPlayPrompt(false);
-    mediaHasFrame = false;
-    if (currentMode === 'video' && video.dataset.srcUrl) {
-      codecNotice.classList.add('is-visible');
+  function pumpNextNativePreload() {
+    clearTimeout(nativePreloadAdvanceTimer);
+    const next = nativePreloadQueue.find((e) => !e.srcAttached);
+    if (!next) return;
+    attachNativeEntrySrc(next);
+    // Safety fallback so a slow video never permanently blocks the next video from preloading
+    nativePreloadAdvanceTimer = setTimeout(() => {
+      if (!next.preloadDone) {
+        next.preloadDone = true;
+        pumpNextNativePreload();
+      }
+    }, 18000);
+  }
+
+  function clearNativePool() {
+    clearTimeout(nativePreloadTimer);
+    clearTimeout(nativePreloadAdvanceTimer);
+    nativePreloadQueue = [];
+    for (const entry of nativePool.values()) {
+      entry.video.pause();
+      entry.video.removeAttribute('src');
+      entry.video.load();
+      entry.video.remove();
     }
-  });
+    nativePool.clear();
+    activeVideo = sharedVideo;
+  }
+
+  /**
+   * Registers persistent native <video preload="auto"> elements (1 per video scene)
+   * and preloads them sequentially (Video 1 -> 2 -> 3) in the browser's C++ media engine
+   * without ever clearing src or wiping their buffer on scroll.
+   */
+  function setScenes(scenes) {
+    clearNativePool();
+    if (!Array.isArray(scenes) || !scenes.length) return;
+
+    for (const scene of scenes) {
+      if (!scene.isNativeMedia || scene.mediaType !== 'video' || !scene.mediaUrl) continue;
+      const vid = document.createElement('video');
+      vid.className = 'projected-video is-parked-video';
+      vid.playsInline = true;
+      vid.setAttribute('playsinline', '');
+      vid.setAttribute('webkit-playsinline', '');
+      vid.muted = true;
+      vid.setAttribute('muted', '');
+      vid.loop = true;
+      vid.preload = 'auto';
+      if (scene.posterUrl) {
+        vid.poster = scene.posterUrl;
+      }
+      applyObjectPosition(vid, scene.objectPosition);
+      frame.insertBefore(vid, fallbackImg);
+
+      const entry = {
+        video: vid,
+        scene,
+        srcAttached: false,
+        preloadDone: false,
+      };
+
+      const checkPreloadDone = () => {
+        if (entry.preloadDone) return;
+        const dur = vid.duration || 0;
+        const bufEnd = vid.buffered.length > 0 ? vid.buffered.end(vid.buffered.length - 1) : 0;
+        if (vid.readyState >= 4 || (dur > 0 && bufEnd >= dur * 0.9)) {
+          entry.preloadDone = true;
+          diagLog(`NAT-READY #${scene.id} buf=${bufEnd.toFixed(1)}/${dur.toFixed(1)}s`);
+          pumpNextNativePreload();
+        }
+      };
+      vid.addEventListener('canplaythrough', checkPreloadDone);
+      vid.addEventListener('progress', checkPreloadDone);
+      vid.addEventListener('error', () => {
+        if (!entry.preloadDone) {
+          entry.preloadDone = true;
+          pumpNextNativePreload();
+        }
+      });
+
+      wireVideoEvents(vid, scene);
+      nativePool.set(scene.id, entry);
+      nativePreloadQueue.push(entry);
+    }
+
+    if (nativePreloadQueue.length > 0) {
+      // Keep sharedVideo parked while persistent native video pool is active
+      sharedVideo.classList.add('is-parked-video');
+      // Give Scene 1 photo 700ms head start, then start buffering Video 1 natively
+      nativePreloadTimer = setTimeout(() => {
+        pumpNextNativePreload();
+      }, 700);
+    } else {
+      sharedVideo.classList.remove('is-parked-video');
+    }
+  }
+
+  function parkAllVideosExcept(keepVideo) {
+    if (sharedVideo !== keepVideo) {
+      if (!sharedVideo.paused) sharedVideo.pause();
+      sharedVideo.classList.add('is-parked-video');
+    }
+    for (const entry of nativePool.values()) {
+      if (entry.video !== keepVideo) {
+        if (!entry.video.paused) entry.video.pause();
+        entry.video.classList.add('is-parked-video');
+      }
+    }
+  }
 
   fallbackImg.addEventListener('load', () => {
     mediaHasFrame = fallbackImg.naturalWidth > 0;
@@ -239,13 +400,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     if (fallbackImg.naturalWidth > 0 && fallbackImg.naturalHeight > 0 && activePortalRef) {
       activePortalRef.mediaAspect = fallbackImg.naturalWidth / fallbackImg.naturalHeight;
       if (onAspectUpdated) onAspectUpdated(activePortalRef);
-    }
-  });
-
-  video.addEventListener('timeupdate', () => {
-    if (video.duration > 0) {
-      const pct = (video.currentTime / video.duration) * 100;
-      progressFill.style.width = `${pct.toFixed(2)}%`;
     }
   });
 
@@ -263,19 +417,25 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     playPending = false;
     mediaHasFrame = false;
     showPlayPrompt(false);
-    video.pause();
-    video.removeAttribute('src');
-    delete video.dataset.srcUrl;
-    video.poster = '';
-    video.load();
+    // NEVER wipe src/buffer of persistent native pooled videos! Only pause & park them.
+    if (activeVideo !== sharedVideo) {
+      activeVideo.pause();
+      activeVideo.classList.add('is-parked-video');
+      return;
+    }
+    sharedVideo.pause();
+    sharedVideo.removeAttribute('src');
+    delete sharedVideo.dataset.srcUrl;
+    sharedVideo.poster = '';
+    sharedVideo.load();
   }
 
   function hide(resetScene = false) {
     clearTimeout(pillDelayTimer);
     isOverlayVisible = false;
     isOverlayOpaque = false;
-    if (currentMode === 'video' && !video.paused) {
-      video.pause();
+    if (currentMode === 'video' && !activeVideo.paused) {
+      activeVideo.pause();
     }
     decryptingPill.classList.remove('is-visible');
     frame.classList.remove('is-loading-blob');
@@ -336,19 +496,19 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     decryptingPill.classList.remove('is-visible');
     controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
 
-    if (portal.resolvedMediaUrl && video.poster !== portal.resolvedMediaUrl) {
-      video.poster = portal.resolvedMediaUrl;
+    if (portal.resolvedMediaUrl && sharedVideo.poster !== portal.resolvedMediaUrl) {
+      sharedVideo.poster = portal.resolvedMediaUrl;
     }
 
     const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
-    video.muted = !shouldTryUnmuted;
+    sharedVideo.muted = !shouldTryUnmuted;
     syncSoundUi();
 
-    if (video.dataset.srcUrl !== url) {
-      video.dataset.srcUrl = url;
-      video.src = url;
-      video.load();
-    } else if (video.readyState >= 2) {
+    if (sharedVideo.dataset.srcUrl !== url) {
+      sharedVideo.dataset.srcUrl = url;
+      sharedVideo.src = url;
+      sharedVideo.load();
+    } else if (sharedVideo.readyState >= 2) {
       markVideoFrameReady();
     }
   }
@@ -361,51 +521,83 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     currentSceneRef = scene;
     currentMode = 'video';
     userPaused = false;
+    playPending = false;
     mediaHasFrame = false;
     showPlayPrompt(false);
-    progressFill.style.width = '0%';
 
     fallbackImg.style.display = 'none';
     codecNotice.classList.remove('is-visible');
-    video.style.display = 'block';
-    applyObjectPosition(video, scene.objectPosition);
     progressTrack.style.display = 'block';
 
-    // Show WebP poster seamlessly on <video>
-    const posterSrc = scene.posterUrl || portal.resolvedMediaUrl;
-    if (posterSrc) {
-      video.poster = posterSrc;
-    }
-
-    // Native progressive +faststart MP4 mode: let the browser's C++ media engine handle
-    // HTTP 206 byte-range streaming, hardware buffering, and persistent HTTP caching natively.
-    if (scene.isNativeMedia && scene.mediaUrl) {
-      if (scene.abortInFlightVideo) {
-        scene.abortInFlightVideo();
+    // Native persistent <video preload="auto"> pool: NEVER wipe src or call load() on an
+    // already-attached element — just unpark it and call play() with its entire buffer intact!
+    const pooled = scene.isNativeMedia ? nativePool.get(scene.id) : null;
+    if (pooled) {
+      activeVideo = pooled.video;
+      parkAllVideosExcept(activeVideo);
+      activeVideo.classList.remove('is-parked-video');
+      applyObjectPosition(activeVideo, scene.objectPosition);
+      if (!pooled.srcAttached) {
+        attachNativeEntrySrc(pooled);
       }
-      const warmed = Boolean(scene.isNativeWarmed?.());
-      diagLog(`BIND-NAT #${scene.id} warmed=${warmed}`);
+
+      const bufEnd = activeVideo.buffered.length > 0
+        ? activeVideo.buffered.end(activeVideo.buffered.length - 1).toFixed(1)
+        : '0';
+      diagLog(`ACTIVATE-NAT #${scene.id} rs=${activeVideo.readyState} buf=${bufEnd}s`);
 
       frame.classList.remove('is-loading-blob');
       controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
       const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
-      video.muted = !shouldTryUnmuted;
+      activeVideo.muted = !shouldTryUnmuted;
       syncSoundUi();
 
-      if (video.dataset.srcUrl !== scene.mediaUrl) {
+      if (activeVideo.duration > 0) {
+        progressFill.style.width = `${((activeVideo.currentTime / activeVideo.duration) * 100).toFixed(2)}%`;
+      } else {
+        progressFill.style.width = '0%';
+      }
+
+      if (activeVideo.readyState >= 2) {
+        markVideoFrameReady();
+      } else {
         decryptingPill.classList.remove('is-visible');
-        if (!warmed) {
-          pillDelayTimer = setTimeout(() => {
-            if (gen === bindGen && currentSceneId === scene.id && !mediaHasFrame) {
-              decryptingLabel.textContent = 'Loading video…';
-              decryptingPill.classList.add('is-visible');
-            }
-          }, 350);
-        }
-        video.dataset.srcUrl = scene.mediaUrl;
-        video.src = scene.mediaUrl;
-        video.load();
-      } else if (video.readyState >= 2) {
+        pillDelayTimer = setTimeout(() => {
+          if (gen === bindGen && currentSceneId === scene.id && !mediaHasFrame) {
+            decryptingLabel.textContent = 'Loading video…';
+            decryptingPill.classList.add('is-visible');
+          }
+        }, 350);
+      }
+      return;
+    }
+
+    // Shared <video> path (encrypted MSE / Blob fallback or unpooled native video)
+    activeVideo = sharedVideo;
+    parkAllVideosExcept(sharedVideo);
+    sharedVideo.classList.remove('is-parked-video');
+    sharedVideo.style.display = 'block';
+    applyObjectPosition(sharedVideo, scene.objectPosition);
+    progressFill.style.width = '0%';
+
+    const posterSrc = scene.posterUrl || portal.resolvedMediaUrl;
+    if (posterSrc) {
+      sharedVideo.poster = posterSrc;
+    }
+
+    if (scene.isNativeMedia && scene.mediaUrl) {
+      diagLog(`BIND-NAT #${scene.id}`);
+      frame.classList.remove('is-loading-blob');
+      controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
+      const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
+      sharedVideo.muted = !shouldTryUnmuted;
+      syncSoundUi();
+
+      if (sharedVideo.dataset.srcUrl !== scene.mediaUrl) {
+        sharedVideo.dataset.srcUrl = scene.mediaUrl;
+        sharedVideo.src = scene.mediaUrl;
+        sharedVideo.load();
+      } else if (sharedVideo.readyState >= 2) {
         markVideoFrameReady();
       }
       return;
@@ -425,7 +617,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       diagLog(`BIND-MSE #${scene.id} c01Cached=${leadCached}`);
 
       const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
-      video.muted = !shouldTryUnmuted;
+      sharedVideo.muted = !shouldTryUnmuted;
       syncSoundUi();
 
       if (!leadCached) {
@@ -440,7 +632,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       }
 
       try {
-        activeStream = attachStreamingVideo(video, scene, {
+        activeStream = attachStreamingVideo(sharedVideo, scene, {
           onChunk0Ready() {
             if (gen !== bindGen || currentSceneId !== scene.id) return;
             streamReady = true;
@@ -484,9 +676,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     currentSceneRef = scene;
     currentMode = 'image';
     mediaHasFrame = false;
-    if (!video.paused) video.pause();
+    parkAllVideosExcept(null);
 
-    video.style.display = 'none';
     frame.classList.remove('is-loading-blob');
     decryptingPill.classList.remove('is-visible');
     showPlayPrompt(false);
@@ -528,7 +719,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
     const alpha = Math.max(0, Math.min(1, (activeFocus - 0.55) / 0.3));
     if (alpha <= 0.01) {
-      // Keep bound if still on same scene, reset if scrolled away to another scene
+      // Keep bound if still on same scene, pause & park if scrolled away
       hide(currentSceneId !== activeScene.id);
       return;
     }
@@ -537,16 +728,16 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       isVideo &&
       (currentSceneId !== activeScene.id ||
         (activeScene.isNativeMedia
-          ? video.dataset.srcUrl !== activeScene.mediaUrl
-          : (!activeStream && activePortal.resolvedVideoUrl && video.dataset.srcUrl !== activePortal.resolvedVideoUrl) ||
-            (!activeStream && !activePortal.resolvedVideoUrl && video.dataset.srcUrl)));
+          ? activeVideo.dataset.srcUrl !== activeScene.mediaUrl
+          : (!activeStream && activePortal.resolvedVideoUrl && sharedVideo.dataset.srcUrl !== activePortal.resolvedVideoUrl) ||
+            (!activeStream && !activePortal.resolvedVideoUrl && sharedVideo.dataset.srcUrl)));
 
     if (videoNeedsRebind) {
       bindVideoScene(activeScene, activePortal);
     } else if (isFallbackImg && currentSceneId !== activeScene.id) {
       bindFallbackImage(activeScene, activePortal);
-    } else if (isVideo && activePortal.resolvedMediaUrl && video.poster !== activePortal.resolvedMediaUrl) {
-      video.poster = activePortal.resolvedMediaUrl;
+    } else if (isVideo && activePortal.resolvedMediaUrl && activeVideo.poster !== activePortal.resolvedMediaUrl) {
+      activeVideo.poster = activePortal.resolvedMediaUrl;
     }
 
     // Lock frame pixel-perfect onto projected 3D portal bounds via GPU-composited transform.
@@ -585,14 +776,15 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     isOverlayVisible = true;
     isOverlayOpaque = alpha >= 0.99;
 
-    const canAttemptPlay = activeStream ? streamReady : Boolean(video.dataset.srcUrl);
-    if (isVideo && alpha > 0.65 && !userPaused && !playPending && video.paused && canAttemptPlay) {
+    const vid = activeVideo;
+    const canAttemptPlay = activeStream ? streamReady : Boolean(vid.dataset.srcUrl);
+    if (isVideo && alpha > 0.65 && !userPaused && !playPending && vid.paused && canAttemptPlay) {
       playPending = true;
       const playGen = bindGen;
-      video.play().then(() => {
+      vid.play().then(() => {
         playPending = false;
-        if (playGen !== bindGen || !isOverlayVisible || currentMode !== 'video') {
-          video.pause();
+        if (playGen !== bindGen || !isOverlayVisible || currentMode !== 'video' || vid !== activeVideo) {
+          vid.pause();
           return;
         }
         showPlayPrompt(false);
@@ -600,13 +792,13 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       }).catch((err) => {
         playPending = false;
         // Ignore AbortError or stale play attempts after scrolling away (prevents ghost background playback)
-        if (err?.name === 'AbortError' || playGen !== bindGen || !isOverlayVisible || currentMode !== 'video' || userPaused) {
+        if (err?.name === 'AbortError' || playGen !== bindGen || !isOverlayVisible || currentMode !== 'video' || userPaused || vid !== activeVideo) {
           return;
         }
-        if (!video.muted) {
-          video.muted = true;
+        if (!vid.muted) {
+          vid.muted = true;
           syncSoundUi();
-          video.play().then(() => showPlayPrompt(false)).catch(() => {
+          vid.play().then(() => showPlayPrompt(false)).catch(() => {
             // iOS Low Power Mode can block even muted autoplay: show a clean tap-to-play prompt
             userPaused = true;
             showPlayPrompt(true);
@@ -623,12 +815,13 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
   return {
     element: layer,
+    setScenes,
     update,
     isOpaqueOnScene(sceneId) {
       return currentSceneId === sceneId && isOverlayOpaque && mediaHasFrame;
     },
     pause() {
-      if (!video.paused) video.pause();
+      if (!activeVideo.paused) activeVideo.pause();
     },
     destroy() {
       bindGen++;
@@ -636,6 +829,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       window.removeEventListener('orientationchange', onViewportResize);
       clearTimeout(indicatorTimer);
       clearTimeout(pillDelayTimer);
+      clearNativePool();
       clearVideoSource();
       fallbackImg.removeAttribute('src');
       layer.remove();

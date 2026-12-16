@@ -257,12 +257,12 @@ export class JourneyEngine {
     const loadOffsets = this.isMobile ? [0, 1, -1, 2, -2] : [0, 1, 2, -1, 3, -2];
     const maxGpuDist = this.isMobile ? 2 : 4;
 
-    // 1. Abort unfinished in-flight video downloads the user scrolled past (or far away when
-    //    the newly active scene still needs to download its photo from the network).
+    // 1. Abort unfinished in-flight encrypted video downloads the user scrolled past.
+    //    (Never abort persistent native <video preload="auto"> elements.)
     const activeNeedsPhoto = !this.portals[centerIndex]?.resolvedMediaUrl;
     for (let i = 0; i < this.portals.length; i++) {
       const dist = Math.abs(i - centerIndex);
-      if (this.portals[i].sceneData.mediaType === 'video') {
+      if (this.portals[i].sceneData.mediaType === 'video' && !this.portals[i].sceneData.isNativeMedia) {
         const scrolledPast = centerIndex > i + 1;
         const farWhileLoadingActive = dist > 1 && activeNeedsPhoto;
         if (scrolledPast || farWhileLoadingActive) {
@@ -326,45 +326,11 @@ export class JourneyEngine {
 
     const runQueue = async () => {
       try {
-        // Native media mode: warm immediate photos (+0..+4), then videos in reading order
-        // into the browser's native HTTP disk cache, then remaining photos.
+        // Native media mode: persistent <video preload="auto"> elements in VideoOverlay
+        // handle sequential Video 1 -> 2 -> 3 buffering via the browser's C++ media engine,
+        // and _ensureWindowLoaded loads nearby photos on demand via native browser HTTP cache.
+        // Do NOT flood the connection with far-off Scenes 10-17 or competing JS fetch() calls!
         if (this.portals[0]?.sceneData?.isNativeMedia) {
-          const activeStart = Math.max(0, Math.min(this.portals.length - 1, Math.round(this.smoothSceneFloat)));
-          const order = [];
-          for (let i = activeStart; i < this.portals.length; i++) order.push(i);
-          for (let i = activeStart - 1; i >= 0; i--) order.push(i);
-
-          // Step 1: immediate upcoming photos/posters (+0..+4)
-          for (let offset = 0; offset <= 4; offset++) {
-            const idx = activeStart + offset;
-            if (idx >= this.portals.length || this.disposed || gen !== this.prefetchGen) break;
-            attemptedMedia.add(idx);
-            await this.portals[idx].prefetchBlobOnly().catch(() => {});
-            await pauseBetween();
-          }
-
-          // Step 2: reading-order photos + native MP4 video warming (abortable on arrival)
-          for (const idx of order) {
-            if (this.disposed || gen !== this.prefetchGen) break;
-            const p = this.portals[idx];
-            if (!attemptedMedia.has(idx)) {
-              attemptedMedia.add(idx);
-              await p.prefetchBlobOnly().catch(() => {});
-              await pauseBetween();
-            }
-            if (
-              p.sceneData.mediaType === 'video' &&
-              p.sceneData.prewarmNativeVideo &&
-              !p.sceneData.isNativeWarmed?.() &&
-              Math.round(this.smoothSceneFloat) !== idx
-            ) {
-              await p.sceneData.prewarmNativeVideo().catch(() => {});
-              await pauseBetween();
-            }
-          }
-          if (!this.disposed && gen === this.prefetchGen) {
-            diagLog('PF-DONE native photos + videos warmed');
-          }
           return;
         }
 
