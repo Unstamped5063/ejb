@@ -1,0 +1,35 @@
+{
+  "year": 2027,
+  "title": "Our 2027 Year in Review",
+  "eyebrow": "Family Holiday Keepsake",
+  "subtitle": "Scroll gently through our year together",
+  "scenes": [
+    {
+      "id": 1,
+      "chapterId": "winter",
+      "chapterLabel": "Chapter I · January",
+      "media": "media/01-january.jpg",
+      "text": "Replace with your first 2027 memory caption.",
+      "objectPosition": {
+        "mobile": "50% 45%",
+        "desktop": "50% 50%"
+      }
+    },
+    {
+      "id": 2,
+      "chapterId": "spring",
+      "chapterLabel": "Chapter II · Spring Moment",
+      "media": "media/02-spring-clip.mp4",
+      "text": "",
+      "hasAudio": true
+    },
+    {
+      "id": 3,
+      "chapterId": "finale",
+      "chapterLabel": "Chapter V · Holiday Finale",
+      "media": "media/03-finale.jpg",
+      "text": "Wishing everyone warmth, health, and joy in the year ahead.",
+      "isFinale": true
+    }
+  ]
+}

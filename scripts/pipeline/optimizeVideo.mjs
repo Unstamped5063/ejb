@@ -1,0 +1,319 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import ffmpegPath from 'ffmpeg-static';
+import ffprobeStatic from 'ffprobe-static';
+import sharp from 'sharp';
+
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_MAX_DIMENSION = 1280;
+const DEFAULT_TARGET_MAX_BYTES = 8 * 1024 * 1024; // 8 MB ceiling for snappy mobile decryption
+const DEFAULT_POSTER_MAX_DIM = 960;
+
+const HDR_TRANSFERS = new Set(['arib-std-b67', 'smpte2084', 'smpte428']);
+
+function getBinaries() {
+  if (!ffmpegPath) {
+    throw new Error('ffmpeg-static binary not found for this platform.');
+  }
+  const ffprobePath = ffprobeStatic?.path;
+  if (!ffprobePath) {
+    throw new Error('ffprobe-static binary not found for this platform.');
+  }
+  return { ffmpegPath, ffprobePath };
+}
+
+function parseFrameRate(rateStr) {
+  if (!rateStr || rateStr === '0/0') return 0;
+  const parts = String(rateStr).split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    return den > 0 ? num / den : 0;
+  }
+  return Number(rateStr) || 0;
+}
+
+export async function probeVideo(filePath) {
+  const { ffprobePath } = getBinaries();
+  const { stdout } = await execFileAsync(
+    ffprobePath,
+    [
+      '-v', 'error',
+      '-show_format',
+      '-show_streams',
+      '-print_format', 'json',
+      filePath,
+    ],
+    { maxBuffer: 8 * 1024 * 1024 }
+  );
+
+  const info = JSON.parse(stdout);
+  const streams = info.streams || [];
+  const videoStream = streams.find((s) => s.codec_type === 'video');
+  const audioStream = streams.find((s) => s.codec_type === 'audio');
+  if (!videoStream) {
+    throw new Error(`No video stream found in ${filePath}`);
+  }
+
+  const colorTransfer = (videoStream.color_transfer || '').toLowerCase();
+  const colorPrimaries = (videoStream.color_primaries || '').toLowerCase();
+  const colorSpace = (videoStream.color_space || '').toLowerCase();
+  const pixFmt = (videoStream.pix_fmt || '').toLowerCase();
+  const isHdr =
+    HDR_TRANSFERS.has(colorTransfer) ||
+    colorPrimaries === 'bt2020' ||
+    colorSpace.startsWith('bt2020');
+
+  const duration = Number(info.format?.duration || videoStream.duration || 0);
+  const fps = parseFrameRate(videoStream.avg_frame_rate || videoStream.r_frame_rate);
+
+  return {
+    codec: videoStream.codec_name,
+    pixFmt,
+    width: Number(videoStream.width),
+    height: Number(videoStream.height),
+    colorTransfer,
+    colorPrimaries,
+    colorSpace,
+    isHdr,
+    fps,
+    duration,
+    hasAudio: Boolean(audioStream),
+    streamCount: streams.length,
+    formatTags: info.format?.tags || {},
+    videoTags: videoStream.tags || {},
+    audioTags: audioStream?.tags || {},
+    sideData: videoStream.side_data_list || [],
+  };
+}
+
+function buildVideoFilter(probe, maxDimension) {
+  // Always produce even dimensions (required by yuv420p H.264) while capping the longer edge.
+  const scaleFilter = `scale=w='if(gte(iw,ih),min(iw,${maxDimension}),-2)':h='if(gte(iw,ih),-2,min(ih,${maxDimension}))':flags=lanczos`;
+
+  if (probe.isHdr) {
+    // Explicit HDR-to-SDR Hable tone-mapping into standard 8-bit Rec.709 TV range.
+    const zscaleInParts = [];
+    if (probe.colorTransfer && HDR_TRANSFERS.has(probe.colorTransfer)) {
+      zscaleInParts.push(`tin=${probe.colorTransfer}`);
+    }
+    if (probe.colorPrimaries === 'bt2020') {
+      zscaleInParts.push('pin=bt2020');
+    }
+    if (probe.colorSpace && probe.colorSpace.startsWith('bt2020')) {
+      zscaleInParts.push(`min=${probe.colorSpace}`);
+    }
+    const linearPrefix = zscaleInParts.length > 0 ? `${zscaleInParts.join(':')}:` : '';
+
+    return [
+      scaleFilter,
+      `zscale=${linearPrefix}t=linear:npl=100`,
+      'format=gbrpf32le',
+      'zscale=p=bt709',
+      'tonemap=tonemap=hable:desat=0',
+      'zscale=t=bt709:m=bt709:r=tv',
+      'format=yuv420p',
+    ].join(',');
+  }
+
+  return `${scaleFilter},format=yuv420p`;
+}
+
+async function transcodeOnce(inputPath, outputPath, probe, { crf, maxDimension, keepAudio }) {
+  const { ffmpegPath } = getBinaries();
+  const vf = buildVideoFilter(probe, maxDimension);
+
+  const args = [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-y',
+    '-i', inputPath,
+    '-map', '0:v:0',
+  ];
+
+  if (keepAudio && probe.hasAudio) {
+    args.push('-map', '0:a:0');
+  } else {
+    args.push('-an');
+  }
+
+  // Strip ALL container/stream metadata, chapters, timed metadata (e.g. Apple/Pixel GPS, mett streams),
+  // and ffmpeg encoder tags.
+  args.push(
+    '-map_metadata', '-1',
+    '-map_chapters', '-1',
+    '-fflags', '+bitexact',
+    '-flags:v', '+bitexact',
+    '-flags:a', '+bitexact',
+    '-vf', vf,
+    '-c:v', 'libx264',
+    '-preset', 'medium',
+    '-crf', String(crf),
+    '-profile:v', 'high',
+    '-level:v', '4.1',
+    '-pix_fmt', 'yuv420p',
+    '-colorspace', 'bt709',
+    '-color_primaries', 'bt709',
+    '-color_trc', 'bt709',
+    '-max_muxing_queue_size', '1024',
+    '-movflags', '+faststart'
+  );
+
+  // Cap ultra-high frame-rate phone clips (60fps/120fps) to 30fps for lean mobile bandwidth
+  if (probe.fps > 35) {
+    args.push('-r', '30');
+  }
+
+  if (keepAudio && probe.hasAudio) {
+    args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000');
+  }
+
+  args.push(outputPath);
+
+  await execFileAsync(ffmpegPath, args, { maxBuffer: 16 * 1024 * 1024 });
+}
+
+async function extractPosterWebp(transcodedVideoPath, duration) {
+  const { ffmpegPath } = getBinaries();
+  const seekSec = duration > 0 ? Math.min(0.25, duration * 0.1) : 0;
+
+  const { stdout } = await execFileAsync(
+    ffmpegPath,
+    [
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-ss', seekSec.toFixed(3),
+      '-i', transcodedVideoPath,
+      '-frames:v', '1',
+      '-f', 'image2pipe',
+      '-vcodec', 'png',
+      'pipe:1',
+    ],
+    { encoding: 'buffer', maxBuffer: 20 * 1024 * 1024 }
+  );
+
+  const { data, info } = await sharp(stdout)
+    .toColorspace('srgb')
+    .resize({
+      width: DEFAULT_POSTER_MAX_DIM,
+      height: DEFAULT_POSTER_MAX_DIM,
+      fit: 'inside',
+      withoutEnlargement: true,
+    })
+    .webp({ quality: 76, effort: 5 })
+    .toBuffer({ resolveWithObject: true });
+
+  return {
+    buffer: data,
+    mimeType: 'image/webp',
+    width: info.width,
+    height: info.height,
+    bytes: data.byteLength,
+  };
+}
+
+const SENSITIVE_TAG_PATTERNS = [
+  'location',
+  'gps',
+  'creation_time',
+  'model',
+  'manufacturer',
+  'make',
+  'author',
+  'artist',
+  'comment',
+  'android',
+  'apple',
+  'quicktime',
+];
+
+function verifyStrippedVideoMetadata(outProbe) {
+  const allTagKeys = [
+    ...Object.keys(outProbe.formatTags || {}),
+    ...Object.keys(outProbe.videoTags || {}),
+    ...Object.keys(outProbe.audioTags || {}),
+  ].map((k) => k.toLowerCase());
+
+  for (const key of allTagKeys) {
+    if (SENSITIVE_TAG_PATTERNS.some((pattern) => key.includes(pattern))) {
+      throw new Error(`Video metadata stripping verification failed: tag "${key}" survived transcode.`);
+    }
+  }
+}
+
+/**
+ * Transcodes any raw phone video (including 10-bit HLG/PQ HDR HEVC hvc1 and
+ * rotated QuickTime clips) into a universal, metadata-free 8-bit SDR H.264 MP4
+ * with +faststart and a compact WebP poster frame.
+ */
+export async function optimizeVideoFile(filePath, {
+  maxDimension = DEFAULT_MAX_DIMENSION,
+  targetMaxBytes = DEFAULT_TARGET_MAX_BYTES,
+  keepAudio = true,
+  generatePoster = true,
+} = {}) {
+  const rawStat = await fs.stat(filePath);
+  const rawBytes = rawStat.size;
+  const inputProbe = await probeVideo(filePath);
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ejb-video-'));
+  try {
+    const outPath = path.join(tempDir, 'out.mp4');
+    const attempts = [
+      { crf: 25, maxDimension },
+      { crf: 28, maxDimension },
+      { crf: 31, maxDimension: Math.min(maxDimension, 960) },
+    ];
+
+    let chosenAttempt = attempts[0];
+    let outStat = null;
+
+    for (const attempt of attempts) {
+      chosenAttempt = attempt;
+      await transcodeOnce(filePath, outPath, inputProbe, {
+        crf: attempt.crf,
+        maxDimension: attempt.maxDimension,
+        keepAudio,
+      });
+      outStat = await fs.stat(outPath);
+      if (outStat.size <= targetMaxBytes) {
+        break;
+      }
+    }
+
+    const outProbe = await probeVideo(outPath);
+    if (outProbe.codec !== 'h264' || outProbe.pixFmt !== 'yuv420p') {
+      throw new Error(
+        `Transcode verification failed: expected h264/yuv420p, got ${outProbe.codec}/${outProbe.pixFmt}.`
+      );
+    }
+    verifyStrippedVideoMetadata(outProbe);
+
+    const videoBuffer = await fs.readFile(outPath);
+    const poster = generatePoster
+      ? await extractPosterWebp(outPath, outProbe.duration)
+      : null;
+
+    return {
+      buffer: videoBuffer,
+      mimeType: 'video/mp4',
+      width: outProbe.width,
+      height: outProbe.height,
+      aspect: Number((outProbe.width / outProbe.height).toFixed(4)),
+      duration: Number(outProbe.duration.toFixed(2)),
+      hasAudioStream: outProbe.hasAudio,
+      wasHdr: inputProbe.isHdr,
+      sourceCodec: inputProbe.codec,
+      crf: chosenAttempt.crf,
+      rawBytes,
+      optimizedBytes: videoBuffer.byteLength,
+      poster,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}

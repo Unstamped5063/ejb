@@ -1,0 +1,435 @@
+/**
+ * Projects crisp hardware-accelerated DOM <video playsinline> (and CORS fallback <img>
+ * if needed in preview mode) seamlessly onto the active 3D portal's screen coordinates.
+ * Designed mobile-first for iOS Safari & Android Chrome audio/autoplay ergonomics.
+ */
+export function createMediaOverlay({ container, onAspectUpdated }) {
+  const layer = document.createElement('div');
+  layer.className = 'media-overlay-layer';
+
+  layer.innerHTML = `
+    <div class="projected-media-frame">
+      <video
+        class="projected-video"
+        playsinline
+        webkit-playsinline
+        muted
+        loop
+        preload="metadata"
+      ></video>
+      <img class="projected-fallback-img" alt="" decoding="async" />
+      <div class="video-decrypting-pill" aria-live="polite">
+        <span class="video-decrypting-dot" aria-hidden="true"></span>
+        <span>Decrypting video…</span>
+      </div>
+      <div class="video-codec-notice" aria-live="polite">
+        <p class="video-codec-title">Unable to play video</p>
+        <p class="video-codec-sub">This browser could not decode the decrypted video stream. Try refreshing or opening in Safari/Chrome.</p>
+      </div>
+      <div class="video-tap-indicator" aria-hidden="true"></div>
+      <div class="video-controls-bar">
+        <button type="button" class="video-sound-pill" aria-label="Toggle video sound">
+          <span class="sound-wave" aria-hidden="true">
+            <i></i><i></i><i></i>
+          </span>
+          <span class="sound-label">Tap for sound</span>
+        </button>
+      </div>
+      <div class="video-progress-track" aria-hidden="true">
+        <div class="video-progress-fill"></div>
+      </div>
+    </div>
+  `;
+
+  const frame = layer.querySelector('.projected-media-frame');
+  const video = layer.querySelector('.projected-video');
+  const fallbackImg = layer.querySelector('.projected-fallback-img');
+  const decryptingPill = layer.querySelector('.video-decrypting-pill');
+  const codecNotice = layer.querySelector('.video-codec-notice');
+  const tapIndicator = layer.querySelector('.video-tap-indicator');
+  const controlsBar = layer.querySelector('.video-controls-bar');
+  const soundPill = layer.querySelector('.video-sound-pill');
+  const soundLabel = layer.querySelector('.sound-label');
+  const progressTrack = layer.querySelector('.video-progress-track');
+  const progressFill = layer.querySelector('.video-progress-fill');
+
+  let currentSceneId = null;
+  let currentSceneRef = null;
+  let currentMode = null; // 'video' | 'image' | null
+  let activePortalRef = null;
+  let userPrefersSound = true;
+  let userPaused = false;
+  let playPending = false;
+  let isOverlayVisible = false;
+  let isOverlayOpaque = false;
+  let mediaHasFrame = false;
+  let indicatorTimer = null;
+  let bindGen = 0;
+
+  let lastTransform = '';
+  let lastW = '';
+  let lastH = '';
+  let lastOpacity = '';
+  let lastPointerEvents = '';
+  let lastCompact = false;
+
+  function applyObjectPosition(el, objectPosition) {
+    if (!objectPosition) {
+      el.style.objectPosition = '';
+      return;
+    }
+    const isMobile = window.matchMedia('(max-width: 768px)').matches;
+    el.style.objectPosition = isMobile
+      ? (objectPosition.mobile || '50% 50%')
+      : (objectPosition.desktop || '50% 50%');
+  }
+
+  const onViewportResize = () => {
+    if (!currentSceneRef) return;
+    if (currentMode === 'video') {
+      applyObjectPosition(video, currentSceneRef.objectPosition);
+    } else if (currentMode === 'image') {
+      applyObjectPosition(fallbackImg, currentSceneRef.objectPosition);
+    }
+  };
+  window.addEventListener('resize', onViewportResize, { passive: true });
+  window.addEventListener('orientationchange', onViewportResize, { passive: true });
+
+  function syncSoundUi() {
+    const isUnmuted = !video.muted;
+    soundPill.classList.toggle('is-unmuted', isUnmuted);
+    soundLabel.textContent = isUnmuted ? 'Sound on' : 'Tap for sound';
+    soundPill.setAttribute('aria-pressed', String(isUnmuted));
+  }
+
+  function flashTapIndicator(symbol) {
+    tapIndicator.textContent = symbol;
+    tapIndicator.classList.add('is-flashing');
+    clearTimeout(indicatorTimer);
+    indicatorTimer = setTimeout(() => {
+      tapIndicator.classList.remove('is-flashing');
+    }, 650);
+  }
+
+  soundPill.addEventListener('click', (e) => {
+    e.stopPropagation();
+    userPrefersSound = video.muted;
+    video.muted = !userPrefersSound;
+    if (!video.muted) {
+      video.volume = 1;
+    }
+    syncSoundUi();
+    // Always invoke play() synchronously inside the tap gesture so iOS Safari
+    // reliably attaches the audio session even if unmuting paused playback.
+    if (video.dataset.srcUrl) {
+      userPaused = false;
+      video.play().then(() => syncSoundUi()).catch(() => {});
+    }
+  });
+
+  video.addEventListener('click', () => {
+    if (video.paused) {
+      userPaused = false;
+      video.play().catch(() => {});
+      flashTapIndicator('▶');
+    } else {
+      userPaused = true;
+      video.pause();
+      flashTapIndicator('❚❚');
+    }
+  });
+
+  video.addEventListener('loadedmetadata', () => {
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      codecNotice.classList.remove('is-visible');
+      if (activePortalRef) {
+        activePortalRef.mediaAspect = video.videoWidth / video.videoHeight;
+        if (onAspectUpdated) onAspectUpdated(activePortalRef);
+      }
+    } else {
+      decryptingPill.classList.remove('is-visible');
+      codecNotice.classList.add('is-visible');
+    }
+  });
+
+  const markVideoFrameReady = () => {
+    if (video.readyState >= 2 && video.videoWidth > 0) {
+      mediaHasFrame = true;
+      frame.classList.remove('is-decrypting');
+      decryptingPill.classList.remove('is-visible');
+      if (currentSceneRef?.hasAudio) {
+        controlsBar.style.display = 'flex';
+      }
+    }
+  };
+  video.addEventListener('loadeddata', markVideoFrameReady);
+  video.addEventListener('canplay', markVideoFrameReady);
+
+  video.addEventListener('error', () => {
+    frame.classList.remove('is-decrypting');
+    decryptingPill.classList.remove('is-visible');
+    mediaHasFrame = false;
+    if (currentMode === 'video' && video.dataset.srcUrl) {
+      codecNotice.classList.add('is-visible');
+    }
+  });
+
+  fallbackImg.addEventListener('load', () => {
+    mediaHasFrame = fallbackImg.naturalWidth > 0;
+    frame.classList.remove('is-decrypting');
+    if (fallbackImg.naturalWidth > 0 && fallbackImg.naturalHeight > 0 && activePortalRef) {
+      activePortalRef.mediaAspect = fallbackImg.naturalWidth / fallbackImg.naturalHeight;
+      if (onAspectUpdated) onAspectUpdated(activePortalRef);
+    }
+  });
+
+  video.addEventListener('timeupdate', () => {
+    if (video.duration > 0) {
+      const pct = (video.currentTime / video.duration) * 100;
+      progressFill.style.width = `${pct.toFixed(2)}%`;
+    }
+  });
+
+  function clearVideoSource() {
+    playPending = false;
+    mediaHasFrame = false;
+    video.pause();
+    video.removeAttribute('src');
+    delete video.dataset.srcUrl;
+    video.poster = '';
+    video.load();
+  }
+
+  function hide(resetScene = false) {
+    isOverlayVisible = false;
+    isOverlayOpaque = false;
+    if (currentMode === 'video' && !video.paused) {
+      video.pause();
+    }
+    decryptingPill.classList.remove('is-visible');
+    frame.classList.remove('is-decrypting');
+    if (lastOpacity !== '0') {
+      lastOpacity = '0';
+      frame.style.opacity = '0';
+    }
+    if (lastPointerEvents !== 'none') {
+      lastPointerEvents = 'none';
+      frame.style.pointerEvents = 'none';
+    }
+    if (resetScene && currentSceneId !== null) {
+      bindGen++;
+      currentSceneId = null;
+      currentSceneRef = null;
+      currentMode = null;
+      clearVideoSource();
+    }
+  }
+
+  async function bindVideoScene(scene, portal) {
+    const gen = ++bindGen;
+    currentSceneId = scene.id;
+    currentSceneRef = scene;
+    currentMode = 'video';
+    userPaused = false;
+    mediaHasFrame = false;
+    progressFill.style.width = '0%';
+
+    fallbackImg.style.display = 'none';
+    codecNotice.classList.remove('is-visible');
+    video.style.display = 'block';
+    applyObjectPosition(video, scene.objectPosition);
+    controlsBar.style.display = 'none';
+    progressTrack.style.display = 'block';
+    frame.classList.add('is-decrypting');
+
+    // Show already-decrypted WebP poster seamlessly while full video decrypts
+    if (portal.resolvedMediaUrl) {
+      video.poster = portal.resolvedMediaUrl;
+    }
+
+    if (!portal.resolvedVideoUrl) {
+      decryptingPill.classList.add('is-visible');
+    }
+
+    let url = null;
+    try {
+      url = portal.resolvedVideoUrl || (await portal.ensureVideoLoaded());
+    } catch (err) {
+      if (gen !== bindGen || currentSceneId !== scene.id) return;
+      frame.classList.remove('is-decrypting');
+      decryptingPill.classList.remove('is-visible');
+      if (err?.code !== 'ABORTED') {
+        codecNotice.classList.add('is-visible');
+      }
+      return;
+    }
+
+    if (gen !== bindGen || currentSceneId !== scene.id || !url) return;
+
+    if (portal.resolvedMediaUrl && video.poster !== portal.resolvedMediaUrl) {
+      video.poster = portal.resolvedMediaUrl;
+    }
+
+    if (video.dataset.srcUrl !== url) {
+      video.dataset.srcUrl = url;
+      video.src = url;
+      video.load();
+    } else if (video.readyState >= 2) {
+      markVideoFrameReady();
+    }
+
+    video.muted = !(scene.hasAudio && userPrefersSound);
+    syncSoundUi();
+  }
+
+  async function bindFallbackImage(scene, portal) {
+    const gen = ++bindGen;
+    currentSceneId = scene.id;
+    currentSceneRef = scene;
+    currentMode = 'image';
+    mediaHasFrame = false;
+    if (!video.paused) video.pause();
+
+    video.style.display = 'none';
+    frame.classList.remove('is-decrypting');
+    decryptingPill.classList.remove('is-visible');
+    codecNotice.classList.remove('is-visible');
+    controlsBar.style.display = 'none';
+    progressTrack.style.display = 'none';
+    fallbackImg.style.display = 'block';
+    applyObjectPosition(fallbackImg, scene.objectPosition);
+
+    try {
+      const url = portal.resolvedMediaUrl || (await scene.loadMediaUrl());
+      if (gen !== bindGen || currentSceneId !== scene.id || !url) return;
+      if (fallbackImg.src !== url) {
+        fallbackImg.src = url;
+        fallbackImg.alt = scene.chapterLabel || `Memory ${scene.id}`;
+      }
+      if (fallbackImg.complete && fallbackImg.naturalWidth > 0) {
+        mediaHasFrame = true;
+      }
+    } catch {
+      // Ignore cancelled/failed fallback loads
+    }
+  }
+
+  function update({ unlocked, activeFocus, activeScene, activePortal, activeBounds }) {
+    activePortalRef = activePortal || null;
+    if (!unlocked || !activeScene || !activePortal || !activeBounds) {
+      hide(true);
+      return;
+    }
+
+    const isVideo = activeScene.mediaType === 'video';
+    const isFallbackImg = !isVideo && activePortal.needsDomFallback;
+
+    if (!isVideo && !isFallbackImg) {
+      hide(true);
+      return;
+    }
+
+    const alpha = Math.max(0, Math.min(1, (activeFocus - 0.55) / 0.3));
+    if (alpha <= 0.01) {
+      // Keep bound if still on same scene, reset if scrolled away to another scene
+      hide(currentSceneId !== activeScene.id);
+      return;
+    }
+
+    const videoNeedsRebind =
+      isVideo &&
+      (currentSceneId !== activeScene.id ||
+        (activePortal.resolvedVideoUrl && video.dataset.srcUrl !== activePortal.resolvedVideoUrl) ||
+        (!activePortal.resolvedVideoUrl && video.dataset.srcUrl));
+
+    if (videoNeedsRebind) {
+      bindVideoScene(activeScene, activePortal);
+    } else if (isFallbackImg && currentSceneId !== activeScene.id) {
+      bindFallbackImage(activeScene, activePortal);
+    } else if (isVideo && activePortal.resolvedMediaUrl && video.poster !== activePortal.resolvedMediaUrl) {
+      video.poster = activePortal.resolvedMediaUrl;
+    }
+
+    // Lock frame pixel-perfect onto projected 3D portal bounds via GPU-composited transform
+    const nextTransform = `translate3d(${activeBounds.left.toFixed(1)}px, ${activeBounds.top.toFixed(1)}px, 0)`;
+    const nextW = `${activeBounds.width.toFixed(1)}px`;
+    const nextH = `${activeBounds.height.toFixed(1)}px`;
+    const nextOpacity = alpha.toFixed(3);
+    const nextPe = alpha > 0.5 ? 'auto' : 'none';
+    const nextCompact = activeBounds.width < 205;
+
+    if (nextTransform !== lastTransform) {
+      lastTransform = nextTransform;
+      frame.style.transform = nextTransform;
+    }
+    if (nextW !== lastW) {
+      lastW = nextW;
+      frame.style.width = nextW;
+    }
+    if (nextH !== lastH) {
+      lastH = nextH;
+      frame.style.height = nextH;
+    }
+    if (nextOpacity !== lastOpacity) {
+      lastOpacity = nextOpacity;
+      frame.style.opacity = nextOpacity;
+    }
+    if (nextPe !== lastPointerEvents) {
+      lastPointerEvents = nextPe;
+      frame.style.pointerEvents = nextPe;
+    }
+    if (nextCompact !== lastCompact) {
+      lastCompact = nextCompact;
+      frame.classList.toggle('is-compact-frame', nextCompact);
+    }
+
+    isOverlayVisible = true;
+    isOverlayOpaque = alpha >= 0.99;
+
+    if (isVideo && alpha > 0.65 && !userPaused && !playPending && video.paused && video.dataset.srcUrl) {
+      playPending = true;
+      const playGen = bindGen;
+      video.play().then(() => {
+        playPending = false;
+        if (playGen !== bindGen || !isOverlayVisible || currentMode !== 'video') {
+          video.pause();
+          return;
+        }
+        syncSoundUi();
+      }).catch((err) => {
+        playPending = false;
+        // Ignore AbortError or stale play attempts after scrolling away (prevents ghost background playback)
+        if (err?.name === 'AbortError' || playGen !== bindGen || !isOverlayVisible || currentMode !== 'video' || userPaused) {
+          return;
+        }
+        if (!video.muted) {
+          video.muted = true;
+          syncSoundUi();
+          video.play().catch(() => {});
+        }
+      });
+    }
+  }
+
+  container.appendChild(layer);
+
+  return {
+    element: layer,
+    update,
+    isOpaqueOnScene(sceneId) {
+      return currentSceneId === sceneId && isOverlayOpaque && mediaHasFrame;
+    },
+    pause() {
+      if (!video.paused) video.pause();
+    },
+    destroy() {
+      bindGen++;
+      window.removeEventListener('resize', onViewportResize);
+      window.removeEventListener('orientationchange', onViewportResize);
+      clearTimeout(indicatorTimer);
+      clearVideoSource();
+      fallbackImg.removeAttribute('src');
+      layer.remove();
+    },
+  };
+}

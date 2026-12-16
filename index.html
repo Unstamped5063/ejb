@@ -2,40 +2,17 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Our 2025</title>
-    <link rel="stylesheet" href="styles.css">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex">
+    <meta name="referrer" content="no-referrer">
+    <!-- SECURITY_CSP_META -->
+    <meta name="theme-color" content="#070b18">
+    <title>Winter Wonderland</title>
+    <link rel="icon" href="/favicon.ico" type="image/x-icon">
 </head>
 <body>
-    <!-- Password gate overlay -->
-    <div id="password-gate" class="password-overlay">
-        <div class="password-container">
-            <h1 class="password-title">A Year of Growth, Change, and a Major Surprise</h1>
-            <p class="password-subtitle">Enter password to continue</p>
-            <form id="password-form">
-                <input 
-                    type="password" 
-                    id="password-input" 
-                    class="password-input" 
-                    placeholder="Password"
-                    autocomplete="off"
-                    required
-                />
-                <button type="submit" class="password-submit">Enter</button>
-            </form>
-            <p id="password-error" class="password-error"></p>
-        </div>
-    </div>
-    
-    <!-- Background images will be dynamically inserted here -->
-    <div id="background-container"></div>
-    
-    <!-- Text overlays will be dynamically inserted here -->
-    <div id="content-container"></div>
-    
-    <!-- Scripts -->
-    <script src="story-data.js"></script>
-    <script src="script.js"></script>
+    <div id="app"></div>
+    <script type="module" src="/src/main.js"></script>
 </body>
 </html>
 

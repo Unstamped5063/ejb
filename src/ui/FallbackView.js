@@ -1,0 +1,420 @@
+/**
+ * 2D Calm Keepsake mode for prefers-reduced-motion users, devices without WebGL,
+ * or anyone toggling "2D Calm" from the top bar.
+ *
+ * Uses IntersectionObserver to progressively decrypt upcoming encrypted photos
+ * and videos ahead of scroll while releasing far-away ephemeral Blob URLs to
+ * keep mobile memory and cellular bandwidth light.
+ */
+export function createFallbackView({
+  container,
+  scenes,
+  headerLabel,
+  onSwitchTo3D,
+  canUse3D,
+  initialSceneIndex = 0,
+  onActiveSceneChange,
+}) {
+  const root = document.createElement('main');
+  root.className = 'fallback-journey';
+
+  const brandLabel = headerLabel || scenes[0]?.chapterLabel || 'Happy Holidays';
+  const topbar = document.createElement('header');
+  topbar.className = 'fallback-topbar';
+  const brandSpan = document.createElement('span');
+  brandSpan.className = 'fallback-brand';
+  brandSpan.textContent = brandLabel;
+  topbar.appendChild(brandSpan);
+  if (canUse3D) {
+    const btn3d = document.createElement('button');
+    btn3d.type = 'button';
+    btn3d.className = 'hud-mode-btn fallback-3d-btn';
+    btn3d.textContent = '3D Journey';
+    btn3d.addEventListener('click', () => {
+      if (onSwitchTo3D) onSwitchTo3D();
+    });
+    topbar.appendChild(btn3d);
+  }
+  root.appendChild(topbar);
+
+  const list = document.createElement('div');
+  list.className = 'fallback-scenes';
+  root.appendChild(list);
+
+  const entries = [];
+  let preferSound = true;
+  let destroyed = false;
+
+  function applyObjectPosition(el, objectPosition) {
+    if (!objectPosition) {
+      el.style.objectPosition = '';
+      return;
+    }
+    const isMobile = window.matchMedia('(max-width: 768px)').matches;
+    el.style.objectPosition = isMobile
+      ? (objectPosition.mobile || '50% 50%')
+      : (objectPosition.desktop || '50% 50%');
+  }
+
+  const onViewportResize = () => {
+    for (const item of entries) {
+      applyObjectPosition(item.mediaEl, item.scene.objectPosition);
+    }
+  };
+  window.addEventListener('resize', onViewportResize, { passive: true });
+  window.addEventListener('orientationchange', onViewportResize, { passive: true });
+
+  function syncItemSoundUi(item) {
+    if (!item.soundBtn) return;
+    const isUnmuted = !item.mediaEl.muted;
+    item.soundBtn.classList.toggle('is-unmuted', isUnmuted);
+    item.soundBtn.querySelector('.sound-label').textContent = isUnmuted ? 'Sound on' : 'Tap for sound';
+    item.soundBtn.setAttribute('aria-pressed', String(isUnmuted));
+  }
+
+  function flashItemTapIndicator(item, symbol) {
+    if (!item.tapIndicator) return;
+    item.tapIndicator.textContent = symbol;
+    item.tapIndicator.classList.add('is-flashing');
+    clearTimeout(item.indicatorTimer);
+    item.indicatorTimer = setTimeout(() => {
+      item.tapIndicator.classList.remove('is-flashing');
+    }, 650);
+  }
+
+  function playItemVideo(item) {
+    const vid = item.mediaEl;
+    if (!vid.src || item.userPaused) return;
+    const playGen = item.gen;
+    vid.muted = !(vid.dataset.hasAudio === 'true' && preferSound);
+    syncItemSoundUi(item);
+    vid.play().then(() => {
+      if (destroyed || playGen !== item.gen || !item.article.classList.contains('is-in-view')) {
+        vid.pause();
+        return;
+      }
+      syncItemSoundUi(item);
+    }).catch((err) => {
+      if (err?.name === 'AbortError' || destroyed || playGen !== item.gen || !item.article.classList.contains('is-in-view') || item.userPaused) {
+        return;
+      }
+      vid.muted = true;
+      syncItemSoundUi(item);
+      vid.play().catch(() => {});
+    });
+  }
+
+  async function loadEntryMedia(item) {
+    if (destroyed || item.state === 'loading' || item.state === 'loaded') return;
+    item.state = 'loading';
+    const gen = ++item.gen;
+    item.mediaWrap.classList.add('is-loading');
+
+    try {
+      if (item.scene.mediaType === 'video') {
+        if (item.scene.hasPoster && item.scene.loadPosterUrl) {
+          const posterUrl = await item.scene.loadPosterUrl();
+          if (destroyed || gen !== item.gen) return;
+          if (posterUrl) {
+            item.mediaEl.poster = posterUrl;
+            // Reveal fast WebP poster immediately while full video decrypts over cellular
+            item.mediaWrap.classList.add('is-ready');
+          }
+        }
+        if (item.decryptingPill) {
+          item.decryptingPill.classList.add('is-visible');
+        }
+        const videoUrl = await item.scene.loadMediaUrl();
+        if (destroyed || gen !== item.gen) return;
+        item.mediaEl.src = videoUrl;
+        item.mediaEl.load();
+      } else {
+        const imgUrl = await item.scene.loadMediaUrl();
+        if (destroyed || gen !== item.gen) return;
+        item.mediaEl.src = imgUrl;
+      }
+      item.state = 'loaded';
+      item.mediaWrap.classList.remove('is-loading');
+      item.mediaWrap.classList.add('is-ready');
+      if (item.decryptingPill) {
+        item.decryptingPill.classList.remove('is-visible');
+      }
+      if (item.scene.mediaType === 'video' && item.article.classList.contains('is-in-view')) {
+        playItemVideo(item);
+      }
+    } catch {
+      if (gen === item.gen) {
+        item.state = 'idle';
+        item.mediaWrap.classList.remove('is-loading');
+        if (item.decryptingPill) {
+          item.decryptingPill.classList.remove('is-visible');
+        }
+      }
+    }
+  }
+
+  function releaseEntryMedia(item) {
+    if (item.state === 'idle') return;
+    item.gen++;
+    item.state = 'idle';
+    item.userPaused = false;
+    clearTimeout(item.indicatorTimer);
+    item.mediaWrap.classList.remove('is-loading', 'is-ready');
+    if (item.decryptingPill) {
+      item.decryptingPill.classList.remove('is-visible');
+    }
+
+    if (item.scene.mediaType === 'video') {
+      item.mediaEl.pause();
+      item.mediaEl.removeAttribute('src');
+      item.mediaEl.poster = '';
+      item.mediaEl.load();
+    } else {
+      item.mediaEl.removeAttribute('src');
+    }
+
+    if (item.scene.releaseMediaUrl) {
+      item.scene.releaseMediaUrl();
+    }
+  }
+
+  function syncProgressiveWindow(centerIndex) {
+    for (let i = 0; i < entries.length; i++) {
+      const dist = Math.abs(i - centerIndex);
+      if (dist <= 2) {
+        loadEntryMedia(entries[i]);
+      } else if (dist > 6) {
+        releaseEntryMedia(entries[i]);
+      }
+    }
+  }
+
+  const preloadObserver = new IntersectionObserver(
+    (obsEntries) => {
+      if (destroyed) return;
+      for (const entry of obsEntries) {
+        if (!entry.isIntersecting) continue;
+        const idx = Number(entry.target.dataset.sceneIndex);
+        if (Number.isInteger(idx) && entries[idx]) {
+          loadEntryMedia(entries[idx]);
+          syncProgressiveWindow(idx);
+        }
+      }
+    },
+    { rootMargin: '900px 0px 1100px 0px', threshold: 0.01 }
+  );
+
+  const playObserver = new IntersectionObserver(
+    (obsEntries) => {
+      if (destroyed) return;
+      for (const entry of obsEntries) {
+        entry.target.classList.toggle('is-in-view', entry.isIntersecting);
+        const idx = Number(entry.target.dataset.sceneIndex);
+        if (entry.isIntersecting && entry.intersectionRatio > 0.45 && Number.isInteger(idx) && onActiveSceneChange) {
+          onActiveSceneChange(idx);
+        }
+        const item = entries[idx];
+        if (!item || item.scene.mediaType !== 'video') continue;
+
+        const vid = item.mediaEl;
+        if (entry.isIntersecting && entry.intersectionRatio > 0.45 && vid.src) {
+          playItemVideo(item);
+        } else {
+          vid.pause();
+        }
+      }
+    },
+    { threshold: [0.15, 0.5] }
+  );
+
+  scenes.forEach((scene, idx) => {
+    const article = document.createElement('article');
+    article.className = `fallback-scene chapter-${scene.chapterId}${scene.isFinale ? ' is-finale' : ''}`;
+    article.dataset.sceneIndex = String(idx);
+
+    const meta = document.createElement('div');
+    meta.className = 'fallback-meta';
+    const chapterSpan = document.createElement('span');
+    chapterSpan.className = 'fallback-chapter';
+    chapterSpan.textContent = scene.chapterLabel && scene.chapterLabel !== brandLabel ? scene.chapterLabel : '';
+    const indexSpan = document.createElement('span');
+    indexSpan.className = 'fallback-index';
+    indexSpan.textContent = `${String(idx + 1).padStart(2, '0')} / ${String(scenes.length).padStart(2, '0')}`;
+    meta.appendChild(chapterSpan);
+    meta.appendChild(indexSpan);
+    article.appendChild(meta);
+
+    const mediaWrap = document.createElement('div');
+    mediaWrap.className = 'fallback-media-frame';
+    const initialAspect = scene.aspect || (scene.mediaType === 'video' ? 9 / 16 : 4 / 3);
+    mediaWrap.style.setProperty('--media-aspect', String(initialAspect));
+
+    let mediaEl;
+    let soundBtn = null;
+    let decryptingPill = null;
+    let tapIndicator = null;
+
+    const item = {
+      scene,
+      article,
+      mediaWrap,
+      mediaEl: null,
+      soundBtn: null,
+      decryptingPill: null,
+      tapIndicator: null,
+      indicatorTimer: null,
+      userPaused: false,
+      state: 'idle',
+      gen: 0,
+    };
+
+    if (scene.mediaType === 'video') {
+      const video = document.createElement('video');
+      video.playsInline = true;
+      video.setAttribute('playsinline', '');
+      video.setAttribute('webkit-playsinline', '');
+      video.muted = true;
+      video.setAttribute('muted', '');
+      video.loop = true;
+      video.preload = 'metadata';
+      video.dataset.hasAudio = String(Boolean(scene.hasAudio));
+      video.className = 'fallback-video';
+      applyObjectPosition(video, scene.objectPosition);
+      video.addEventListener('loadedmetadata', () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          mediaWrap.style.setProperty('--media-aspect', String(video.videoWidth / video.videoHeight));
+        }
+      });
+      video.addEventListener('click', () => {
+        if (!video.src) return;
+        if (video.paused) {
+          item.userPaused = false;
+          video.play().catch(() => {});
+          flashItemTapIndicator(item, '▶');
+        } else {
+          item.userPaused = true;
+          video.pause();
+          flashItemTapIndicator(item, '❚❚');
+        }
+      });
+      mediaWrap.appendChild(video);
+      mediaEl = video;
+
+      decryptingPill = document.createElement('div');
+      decryptingPill.className = 'video-decrypting-pill';
+      decryptingPill.setAttribute('aria-live', 'polite');
+      decryptingPill.innerHTML = '<span class="video-decrypting-dot" aria-hidden="true"></span><span>Decrypting video…</span>';
+      mediaWrap.appendChild(decryptingPill);
+
+      tapIndicator = document.createElement('div');
+      tapIndicator.className = 'video-tap-indicator';
+      tapIndicator.setAttribute('aria-hidden', 'true');
+      mediaWrap.appendChild(tapIndicator);
+
+      if (scene.hasAudio) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'video-sound-pill fallback-sound-pill';
+        btn.setAttribute('aria-label', 'Toggle video sound');
+        btn.setAttribute('aria-pressed', 'false');
+        btn.innerHTML = '<span class="sound-wave" aria-hidden="true"><i></i><i></i><i></i></span><span class="sound-label">Tap for sound</span>';
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          preferSound = video.muted;
+          video.muted = !preferSound;
+          if (!video.muted) video.volume = 1;
+          syncItemSoundUi(item);
+          if (video.src) {
+            item.userPaused = false;
+            video.play().then(() => syncItemSoundUi(item)).catch(() => {});
+          }
+        });
+        mediaWrap.appendChild(btn);
+        soundBtn = btn;
+      }
+    } else {
+      const img = document.createElement('img');
+      img.decoding = 'async';
+      img.alt = scene.chapterLabel || `Memory ${scene.id}`;
+      img.className = 'fallback-img';
+      applyObjectPosition(img, scene.objectPosition);
+      img.addEventListener('load', () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          mediaWrap.style.setProperty('--media-aspect', String(img.naturalWidth / img.naturalHeight));
+        }
+      });
+      mediaWrap.appendChild(img);
+      mediaEl = img;
+    }
+
+    item.mediaEl = mediaEl;
+    item.soundBtn = soundBtn;
+    item.decryptingPill = decryptingPill;
+    item.tapIndicator = tapIndicator;
+
+    article.appendChild(mediaWrap);
+
+    if (scene.text && scene.text.trim()) {
+      const p = document.createElement('p');
+      p.className = 'fallback-caption';
+      p.textContent = scene.text;
+      article.appendChild(p);
+    }
+
+    list.appendChild(article);
+    entries.push(item);
+
+    preloadObserver.observe(article);
+    playObserver.observe(article);
+  });
+
+  const startIndex = Math.max(0, Math.min(Math.max(0, entries.length - 1), initialSceneIndex));
+  if (entries.length > 0) {
+    syncProgressiveWindow(startIndex);
+  }
+
+  const footer = document.createElement('footer');
+  footer.className = 'fallback-footer';
+  footer.innerHTML = '<button type="button" class="hud-replay-btn">Back to Start</button>';
+  footer.querySelector('button').addEventListener('click', () => {
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
+  });
+  root.appendChild(footer);
+
+  document.body.classList.remove('locked');
+  container.appendChild(root);
+
+  // Preserve reading position cleanly when toggling from 3D -> 2D Calm (or reset to top)
+  if (startIndex > 0 && entries[startIndex]) {
+    requestAnimationFrame(() => {
+      if (!destroyed && entries[startIndex]) {
+        entries[startIndex].article.scrollIntoView({ behavior: 'auto', block: 'center' });
+      }
+    });
+  } else {
+    window.scrollTo(0, 0);
+  }
+
+  return {
+    element: root,
+    pauseAll() {
+      for (const item of entries) {
+        if (item.scene.mediaType === 'video' && !item.mediaEl.paused) {
+          item.mediaEl.pause();
+        }
+      }
+    },
+    destroy() {
+      destroyed = true;
+      window.removeEventListener('resize', onViewportResize);
+      window.removeEventListener('orientationchange', onViewportResize);
+      preloadObserver.disconnect();
+      playObserver.disconnect();
+      for (const item of entries) {
+        releaseEntryMedia(item);
+      }
+      root.remove();
+    },
+  };
+}
