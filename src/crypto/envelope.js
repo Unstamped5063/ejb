@@ -89,15 +89,24 @@ export function buildManifestHkdfInfo() {
   return textEncoder.encode('ejb-v1:manifest');
 }
 
-export function buildAssetHkdfInfo(assetId) {
+function formatAssetDomainId(assetId, chunkIndex) {
   assertValidAssetId(assetId);
-  return textEncoder.encode(`ejb-v1:asset:${assetId}`);
+  if (chunkIndex === undefined || chunkIndex === null) {
+    return assetId;
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 100_000) {
+    throw new DecryptionError('Invalid encrypted chunk index.', 'INVALID_CHUNK_INDEX');
+  }
+  return `${assetId}:c${chunkIndex}`;
 }
 
-export function buildAssetAad(headerBytes, assetId) {
-  assertValidAssetId(assetId);
+export function buildAssetHkdfInfo(assetId, chunkIndex = null) {
+  return textEncoder.encode(`ejb-v1:asset:${formatAssetDomainId(assetId, chunkIndex)}`);
+}
+
+export function buildAssetAad(headerBytes, assetId, chunkIndex = null) {
   const header = toUint8Array(headerBytes);
-  const idBytes = textEncoder.encode(assetId);
+  const idBytes = textEncoder.encode(formatAssetDomainId(assetId, chunkIndex));
   const aad = new Uint8Array(header.byteLength + idBytes.byteLength);
   aad.set(header, 0);
   aad.set(idBytes, header.byteLength);

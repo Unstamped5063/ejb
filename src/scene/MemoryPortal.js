@@ -357,11 +357,28 @@ export class MemoryPortal {
   }
 
   /**
+   * Pre-warms ONLY Chunk 0 (init + first 2s ~= 200 KB) for streamable fMP4 videos
+   * so videos start playing instantaneously without starving photos on slower mobile links.
+   */
+  async ensureVideoLeadChunkLoaded() {
+    if (this.sceneData.mediaType !== 'video') return null;
+    if (this.sceneData.stream && this.sceneData.loadStreamChunk) {
+      if (this.sceneData.hasCachedStreamChunk?.(0)) return true;
+      return this.sceneData.loadStreamChunk(0, { priority: 'low' });
+    }
+    return this.ensureVideoLoaded({ priority: 'low' });
+  }
+
+  /**
    * Aborts an unfinished in-flight video download (when user scrolls away) without
-   * evicting an already-decrypted video Blob URL.
+   * evicting an already-decrypted video Blob URL or cached stream chunks.
    */
   abortInFlightVideo() {
-    if (this.sceneData.mediaType !== 'video' || this.resolvedVideoUrl || !this.videoLoadPromise) {
+    if (this.sceneData.mediaType !== 'video') return;
+    if (this.sceneData.abortInFlightStream) {
+      this.sceneData.abortInFlightStream();
+    }
+    if (this.resolvedVideoUrl || !this.videoLoadPromise) {
       return;
     }
     this.videoGen++;

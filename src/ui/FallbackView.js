@@ -1,4 +1,5 @@
 import { diagLog } from '../utils/diag.js';
+import { attachStreamingVideo, canUseStreamingMse } from '../crypto/streamVideo.js';
 
 /**
  * 2D Calm Keepsake mode for prefers-reduced-motion users, devices without WebGL,
@@ -144,31 +145,50 @@ export function createFallbackView({
           if (destroyed || gen !== item.gen) return;
           if (posterUrl) {
             item.mediaEl.poster = posterUrl;
-            // Reveal fast WebP poster immediately while full video decrypts over cellular
             item.mediaWrap.classList.add('is-ready');
           }
         }
-        if (item.decryptingPill) {
-          const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
-          if (lbl) lbl.textContent = 'Loading video…';
-          item.decryptingPill.classList.add('is-visible');
-        }
-        const videoUrl = await item.scene.loadMediaUrl({
-          priority: 'low',
-          onProgress(p) {
-            if (destroyed || gen !== item.gen || !item.decryptingPill) return;
+        if (item.scene.stream && canUseStreamingMse(item.scene.stream.mimeCodec)) {
+          const leadCached = Boolean(item.scene.hasCachedStreamChunk?.(0));
+          if (!leadCached && item.decryptingPill) {
             const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
-            if (!lbl) return;
-            if (p.phase === 'decrypt') {
-              lbl.textContent = 'Decrypting video…';
-            } else if (p.total > 0 && p.ratio > 0) {
-              lbl.textContent = `Loading video ${Math.min(99, Math.round(p.ratio * 100))}%…`;
-            }
-          },
-        });
-        if (destroyed || gen !== item.gen) return;
-        item.mediaEl.src = videoUrl;
-        item.mediaEl.load();
+            if (lbl) lbl.textContent = 'Loading video…';
+            item.decryptingPill.classList.add('is-visible');
+          }
+          await new Promise((resolve, reject) => {
+            item.streamHandle = attachStreamingVideo(item.mediaEl, item.scene, {
+              onChunk0Ready() {
+                resolve();
+              },
+              onError(err) {
+                reject(err);
+              },
+            });
+          });
+          if (destroyed || gen !== item.gen) return;
+        } else {
+          if (item.decryptingPill) {
+            const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
+            if (lbl) lbl.textContent = 'Loading video…';
+            item.decryptingPill.classList.add('is-visible');
+          }
+          const videoUrl = await item.scene.loadMediaUrl({
+            priority: 'high',
+            onProgress(p) {
+              if (destroyed || gen !== item.gen || !item.decryptingPill) return;
+              const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
+              if (!lbl) return;
+              if (p.phase === 'decrypt') {
+                lbl.textContent = 'Decrypting video…';
+              } else if (p.total > 0 && p.ratio > 0) {
+                lbl.textContent = `Loading video ${Math.min(99, Math.round(p.ratio * 100))}%…`;
+              }
+            },
+          });
+          if (destroyed || gen !== item.gen) return;
+          item.mediaEl.src = videoUrl;
+          item.mediaEl.load();
+        }
       } else {
         const imgUrl = await item.scene.loadMediaUrl();
         if (destroyed || gen !== item.gen) return;
@@ -205,6 +225,10 @@ export function createFallbackView({
     item.mediaWrap.classList.remove('is-loading', 'is-ready');
     if (item.decryptingPill) {
       item.decryptingPill.classList.remove('is-visible');
+    }
+    if (item.streamHandle) {
+      item.streamHandle.cancel();
+      item.streamHandle = null;
     }
 
     if (item.scene.mediaType === 'video') {
@@ -305,6 +329,7 @@ export function createFallbackView({
       soundBtn: null,
       decryptingPill: null,
       tapIndicator: null,
+      streamHandle: null,
       indicatorTimer: null,
       userPaused: false,
       state: 'idle',
@@ -438,7 +463,13 @@ export function createFallbackView({
             await sc.loadPosterUrl({ priority: 'low' });
           }
           if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
-          if (!destroyed) await sc.loadMediaUrl({ priority: 'low' });
+          if (!destroyed) {
+            if (sc.mediaType === 'video' && sc.stream && sc.loadStreamChunk) {
+              await sc.loadStreamChunk(0, { priority: 'low' });
+            } else if (sc.mediaType !== 'video') {
+              await sc.loadMediaUrl({ priority: 'low' });
+            }
+          }
         } catch {
           // Retry lazily when scrolled into view
         }

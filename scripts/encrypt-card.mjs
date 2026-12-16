@@ -23,6 +23,7 @@ import {
 import {
   createEncryptionSession,
   encryptAsset,
+  encryptChunkedAsset,
   encryptManifest,
   generateOpaqueAssetId,
 } from './pipeline/cryptoNode.mjs';
@@ -230,7 +231,8 @@ export async function runEncryptPipeline({
           generatePoster: generateVideoPosters,
         });
 
-        const encryptedVideo = await encryptAsset(opt.buffer, session, assetId);
+        const { buffer: encryptedVideo, chunks: encryptedChunkRanges } =
+          await encryptChunkedAsset(opt.streamChunks, session, assetId);
         await fs.writeFile(path.join(stageDir, outputName), encryptedVideo);
 
         records.push({
@@ -240,7 +242,7 @@ export async function runEncryptPipeline({
           rawBytes: opt.rawBytes,
           optimizedBytes: opt.optimizedBytes,
           encryptedBytes: encryptedVideo.byteLength,
-          detail: `${opt.width}x${opt.height} h264/yuv420p ${opt.wasHdr ? 'HDR->SDR ' : ''}crf${opt.crf} ${opt.duration}s`,
+          detail: `${opt.width}x${opt.height} h264/yuv420p ${opt.wasHdr ? 'HDR->SDR ' : ''}crf${opt.crf} ${opt.duration}s (${encryptedChunkRanges.length} stream chunks)`,
         });
 
         let posterAssetId = null;
@@ -274,6 +276,10 @@ export async function runEncryptPipeline({
           objectPosition: scene.objectPosition,
           assetId,
           mimeType: opt.mimeType,
+          stream: {
+            mimeCodec: opt.mimeCodec,
+            chunks: encryptedChunkRanges,
+          },
           width: opt.width,
           height: opt.height,
           aspect: opt.aspect,

@@ -54,6 +54,9 @@ export class MediaVault {
   #inFlight = new Map();
   #controllers = new Map();
   #partialAssets = new Map();
+  #streamChunks = new Map(); // assetId -> Map<chunkIndex, Uint8Array>
+  #streamInFlight = new Map(); // `${assetId}:${chunkIndex}` -> Promise<Uint8Array>
+  #streamControllers = new Map(); // `${assetId}:${chunkIndex}` -> AbortController
   #progressListeners = new Map();
   #lastProgress = new Map();
   #activeHighPriorityCount = 0;
@@ -560,11 +563,195 @@ export class MediaVault {
     return promise.finally(cleanupListener);
   }
 
+  hasCachedStreamChunk(assetId, chunkIndex) {
+    return Boolean(this.#streamChunks.get(assetId)?.has(chunkIndex));
+  }
+
+  /**
+   * Fetches & AES-256-GCM decrypts a single independently authenticated fMP4 video chunk
+   * (~180-250 KB) via HTTP 206 Range and caches the decrypted Uint8Array in private RAM.
+   */
+  async getStreamChunkBytes(assetId, chunkIndex, rangePair, { priority = 'high' } = {}) {
+    assertValidAssetId(assetId);
+    if (!Array.isArray(rangePair) || rangePair.length !== 2) {
+      throw new DecryptionError('Invalid encrypted stream chunk range.', 'INVALID_ENVELOPE');
+    }
+    const [offset, byteLength] = rangePair;
+    if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(byteLength) || byteLength <= 0) {
+      throw new DecryptionError('Invalid encrypted stream chunk bounds.', 'INVALID_ENVELOPE');
+    }
+    if (this.#disposed || !this.#masterKey) {
+      throw new DecryptionError('Card must be unlocked before loading media.', 'LOCKED');
+    }
+
+    const cached = this.#streamChunks.get(assetId)?.get(chunkIndex);
+    if (cached) {
+      return cached;
+    }
+
+    const key = `${assetId}:${chunkIndex}`;
+    const pending = this.#streamInFlight.get(key);
+    if (pending) {
+      return pending;
+    }
+
+    const masterKey = this.#masterKey;
+    const controller = new AbortController();
+    this.#streamControllers.set(key, controller);
+    const shortId = assetId.slice(0, 8);
+    const isHigh = priority === 'high';
+
+    if (isHigh) {
+      this.#activeHighPriorityCount++;
+    }
+
+    const promise = (async () => {
+      try {
+        const tStart = performance.now();
+        const end = offset + byteLength - 1;
+        const { response, bytes } = await this.#fetchOneRequest(
+          `${this.#basePath}/${assetId}.enc`,
+          controller.signal,
+          {
+            headers: { Range: `bytes=${offset}-${end}` },
+            cache: 'default',
+            shortId,
+            label: `s${chunkIndex}`,
+          }
+        );
+
+        if (controller.signal.aborted || this.#disposed || this.#masterKey !== masterKey) {
+          throw new DecryptionError('Media load cancelled.', 'ABORTED');
+        }
+
+        // If server/mock ignored Range and returned full 200 OK file, slice the requested chunk cleanly
+        let chunkEnc = bytes;
+        if (response.status !== 206 && bytes.byteLength > byteLength) {
+          chunkEnc = bytes.subarray(offset, offset + byteLength);
+        }
+
+        const tDec = performance.now();
+        const plainBuffer = await decryptAssetBytes(chunkEnc, masterKey, assetId, chunkIndex);
+        const plainBytes = new Uint8Array(plainBuffer);
+        diagLog(
+          `SEG ${shortId}#${chunkIndex} ${Math.round(chunkEnc.byteLength / 1024)}KB ` +
+          `${Math.round(performance.now() - tStart)}ms (dec ${Math.round(performance.now() - tDec)}ms)`
+        );
+
+        if (controller.signal.aborted || this.#disposed || this.#masterKey !== masterKey) {
+          plainBytes.fill(0);
+          throw new DecryptionError('Media load cancelled.', 'ABORTED');
+        }
+
+        let map = this.#streamChunks.get(assetId);
+        if (!map) {
+          map = new Map();
+          this.#streamChunks.set(assetId, map);
+        }
+        map.set(chunkIndex, plainBytes);
+        return plainBytes;
+      } finally {
+        if (this.#streamControllers.get(key) === controller) {
+          this.#streamControllers.delete(key);
+        }
+        if (this.#streamInFlight.get(key) === promise) {
+          this.#streamInFlight.delete(key);
+        }
+        if (isHigh) {
+          this.#activeHighPriorityCount = Math.max(0, this.#activeHighPriorityCount - 1);
+          if (this.#activeHighPriorityCount === 0 && this.#highPriorityIdleWaiters.length > 0) {
+            const waiters = this.#highPriorityIdleWaiters.splice(0);
+            for (const w of waiters) w();
+          }
+        }
+      }
+    })();
+
+    this.#streamInFlight.set(key, promise);
+    return promise;
+  }
+
+  /**
+   * Whole-Blob fallback for chunked encrypted videos on browsers without MSE/ManagedMediaSource
+   * (or Node E2E tests): decrypts every chunk (reusing any cached chunks) into one MP4 Blob URL.
+   */
+  async getChunkedAssetBlobUrl(assetId, mimeType, chunkRanges, { onProgress, priority = 'low' } = {}) {
+    assertValidAssetId(assetId);
+    assertSafeMimeType(mimeType);
+    if (this.#disposed || !this.#masterKey) {
+      throw new DecryptionError('Card must be unlocked before loading media.', 'LOCKED');
+    }
+
+    const existing = this.#blobUrls.get(assetId);
+    if (existing) {
+      return existing;
+    }
+
+    const pending = this.#inFlight.get(assetId);
+    if (pending) {
+      return pending;
+    }
+
+    const masterKey = this.#masterKey;
+    const totalBytes = chunkRanges.reduce((acc, [, len]) => acc + len, 0);
+
+    const promise = (async () => {
+      try {
+        const plainParts = [];
+        let loaded = 0;
+        for (let i = 0; i < chunkRanges.length; i++) {
+          if (this.#disposed || this.#masterKey !== masterKey) {
+            throw new DecryptionError('Media load cancelled.', 'ABORTED');
+          }
+          const part = await this.getStreamChunkBytes(assetId, i, chunkRanges[i], { priority });
+          plainParts.push(part);
+          loaded += chunkRanges[i][1];
+          if (typeof onProgress === 'function') {
+            onProgress({
+              phase: i === chunkRanges.length - 1 ? 'decrypt' : 'fetch',
+              loaded,
+              total: totalBytes,
+              ratio: totalBytes > 0 ? Math.min(1, loaded / totalBytes) : 1,
+            });
+          }
+        }
+
+        if (this.#disposed || this.#masterKey !== masterKey) {
+          throw new DecryptionError('Media load cancelled.', 'ABORTED');
+        }
+
+        const blob = new Blob(plainParts, { type: mimeType });
+        const blobUrl = this.#urlApi.createObjectURL(blob);
+        this.#blobUrls.set(assetId, blobUrl);
+        return blobUrl;
+      } finally {
+        if (this.#inFlight.get(assetId) === promise) {
+          this.#inFlight.delete(assetId);
+        }
+      }
+    })();
+
+    this.#inFlight.set(assetId, promise);
+    return promise;
+  }
+
+  abortInFlightStream(assetId) {
+    const prefix = `${assetId}:`;
+    for (const [key, controller] of this.#streamControllers.entries()) {
+      if (key.startsWith(prefix)) {
+        controller.abort();
+        this.#streamControllers.delete(key);
+        this.#streamInFlight.delete(key);
+      }
+    }
+  }
+
   /**
    * Aborts an in-flight download (e.g. a heavy video the user scrolled past) without
    * revoking any already-completed Blob URLs.
    */
   abortInFlightAsset(assetId) {
+    this.abortInFlightStream(assetId);
     const controller = this.#controllers.get(assetId);
     if (controller) {
       controller.abort();
@@ -574,9 +761,20 @@ export class MediaVault {
     this.#lastProgress.delete(assetId);
   }
 
+  #zeroAndClearStreamChunks(assetId) {
+    const map = this.#streamChunks.get(assetId);
+    if (!map) return;
+    for (const buf of map.values()) {
+      buf.fill(0);
+    }
+    map.clear();
+    this.#streamChunks.delete(assetId);
+  }
+
   releaseAsset(assetId) {
     this.abortInFlightAsset(assetId);
     this.#partialAssets.delete(assetId);
+    this.#zeroAndClearStreamChunks(assetId);
     this.#progressListeners.delete(assetId);
 
     const blobUrl = this.#blobUrls.get(assetId);
@@ -592,6 +790,17 @@ export class MediaVault {
     }
     this.#controllers.clear();
     this.#inFlight.clear();
+
+    for (const controller of this.#streamControllers.values()) {
+      controller.abort();
+    }
+    this.#streamControllers.clear();
+    this.#streamInFlight.clear();
+
+    for (const assetId of [...this.#streamChunks.keys()]) {
+      this.#zeroAndClearStreamChunks(assetId);
+    }
+
     this.#partialAssets.clear();
     this.#progressListeners.clear();
     this.#lastProgress.clear();

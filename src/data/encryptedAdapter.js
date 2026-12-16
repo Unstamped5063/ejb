@@ -68,6 +68,9 @@ export function createEncryptedDataSource({
           const mediaMimeType = scene.mimeType;
           const posterAssetId = scene.posterAssetId || null;
           const posterMimeType = scene.posterMimeType || 'image/webp';
+          const streamInfo = scene.stream && Array.isArray(scene.stream.chunks) && scene.stream.chunks.length > 0
+            ? { mimeCodec: scene.stream.mimeCodec, chunks: scene.stream.chunks }
+            : null;
 
           return {
             id: scene.id,
@@ -83,9 +86,26 @@ export function createEncryptedDataSource({
             aspect: scene.aspect || (scene.width && scene.height ? scene.width / scene.height : null),
             duration: scene.duration || null,
             hasPoster: Boolean(posterAssetId),
+            stream: streamInfo,
 
             async loadMediaUrl(opts) {
+              if (streamInfo) {
+                return vault.getChunkedAssetBlobUrl(mediaAssetId, mediaMimeType, streamInfo.chunks, opts);
+              }
               return vault.getAssetBlobUrl(mediaAssetId, mediaMimeType, opts);
+            },
+
+            hasCachedStreamChunk(chunkIndex) {
+              return Boolean(streamInfo && vault.hasCachedStreamChunk(mediaAssetId, chunkIndex));
+            },
+
+            async loadStreamChunk(chunkIndex, opts) {
+              if (!streamInfo || !streamInfo.chunks[chunkIndex]) return null;
+              return vault.getStreamChunkBytes(mediaAssetId, chunkIndex, streamInfo.chunks[chunkIndex], opts);
+            },
+
+            abortInFlightStream() {
+              vault.abortInFlightStream(mediaAssetId);
             },
 
             async loadPosterUrl(opts) {

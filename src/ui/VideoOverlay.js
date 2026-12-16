@@ -1,4 +1,5 @@
 import { diagLog } from '../utils/diag.js';
+import { attachStreamingVideo, canUseStreamingMse } from '../crypto/streamVideo.js';
 
 /**
  * Projects crisp hardware-accelerated DOM <video playsinline> (and CORS fallback <img>
@@ -62,6 +63,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   let currentSceneRef = null;
   let currentMode = null; // 'video' | 'image' | null
   let activePortalRef = null;
+  let activeStream = null;
+  let streamReady = false;
   let userPrefersSound = true;
   let userUnlockedAudio = false;
   let userPaused = false;
@@ -235,7 +238,16 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     }
   });
 
+  function cancelActiveStream() {
+    if (activeStream) {
+      activeStream.cancel();
+      activeStream = null;
+    }
+    streamReady = false;
+  }
+
   function clearVideoSource() {
+    cancelActiveStream();
     playPending = false;
     mediaHasFrame = false;
     showPlayPrompt(false);
@@ -272,44 +284,11 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     }
   }
 
-  async function bindVideoScene(scene, portal) {
-    const gen = ++bindGen;
-    currentSceneId = scene.id;
-    currentSceneRef = scene;
-    currentMode = 'video';
-    userPaused = false;
-    mediaHasFrame = false;
-    showPlayPrompt(false);
-    progressFill.style.width = '0%';
-
-    fallbackImg.style.display = 'none';
-    codecNotice.classList.remove('is-visible');
-    video.style.display = 'block';
-    applyObjectPosition(video, scene.objectPosition);
-    progressTrack.style.display = 'block';
-
-    // Show already-decrypted WebP poster seamlessly on <video>
-    if (portal.resolvedMediaUrl) {
-      video.poster = portal.resolvedMediaUrl;
-    }
-
-    const alreadyDecrypted = Boolean(portal.resolvedVideoUrl);
-    diagLog(`BIND #${scene.id} cached=${alreadyDecrypted}`);
-    if (!alreadyDecrypted) {
-      controlsBar.style.display = 'none';
-      frame.classList.add('is-loading-blob');
-      decryptingLabel.textContent = 'Loading video…';
-      decryptingPill.classList.add('is-visible');
-    } else {
-      frame.classList.remove('is-loading-blob');
-      decryptingPill.classList.remove('is-visible');
-      controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
-    }
-
+  async function bindWholeBlobVideo(scene, portal, gen) {
     let url = null;
     try {
       url = portal.resolvedVideoUrl || (await portal.ensureVideoLoaded({
-        priority: 'low',
+        priority: 'high',
         onProgress(p) {
           if (gen !== bindGen || currentSceneId !== scene.id) return;
           if (p.phase === 'decrypt') {
@@ -340,8 +319,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       return;
     }
 
-    // Immediately clear loading pill & reveal <video> (never gate visibility on loadeddata,
-    // because mobile browsers defer decoding invisible videos!).
     frame.classList.remove('is-loading-blob');
     decryptingPill.classList.remove('is-visible');
     controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
@@ -350,8 +327,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       video.poster = portal.resolvedMediaUrl;
     }
 
-    // On mobile touch browsers, start muted before the user's first sound tap for instant
-    // zero-rejection inline autoplay; once tapped, reuse the gesture-unlocked element.
     const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
     video.muted = !shouldTryUnmuted;
     syncSoundUi();
@@ -365,8 +340,94 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     }
   }
 
+  async function bindVideoScene(scene, portal) {
+    const gen = ++bindGen;
+    cancelActiveStream();
+    currentSceneId = scene.id;
+    currentSceneRef = scene;
+    currentMode = 'video';
+    userPaused = false;
+    mediaHasFrame = false;
+    showPlayPrompt(false);
+    progressFill.style.width = '0%';
+
+    fallbackImg.style.display = 'none';
+    codecNotice.classList.remove('is-visible');
+    video.style.display = 'block';
+    applyObjectPosition(video, scene.objectPosition);
+    progressTrack.style.display = 'block';
+
+    // Show already-decrypted WebP poster seamlessly on <video>
+    if (portal.resolvedMediaUrl) {
+      video.poster = portal.resolvedMediaUrl;
+    }
+
+    const useStreaming = Boolean(
+      scene.stream &&
+      canUseStreamingMse(scene.stream.mimeCodec) &&
+      !portal.resolvedVideoUrl
+    );
+
+    if (useStreaming) {
+      const leadCached = Boolean(scene.hasCachedStreamChunk?.(0));
+      diagLog(`BIND-MSE #${scene.id} c0Cached=${leadCached}`);
+
+      const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
+      video.muted = !shouldTryUnmuted;
+      syncSoundUi();
+
+      if (!leadCached) {
+        controlsBar.style.display = 'none';
+        frame.classList.add('is-loading-blob');
+        decryptingLabel.textContent = 'Loading video…';
+        decryptingPill.classList.add('is-visible');
+      } else {
+        frame.classList.remove('is-loading-blob');
+        decryptingPill.classList.remove('is-visible');
+        controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
+      }
+
+      try {
+        activeStream = attachStreamingVideo(video, scene, {
+          onChunk0Ready() {
+            if (gen !== bindGen || currentSceneId !== scene.id) return;
+            streamReady = true;
+            frame.classList.remove('is-loading-blob');
+            decryptingPill.classList.remove('is-visible');
+            controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
+          },
+          onError() {
+            if (gen !== bindGen || currentSceneId !== scene.id) return;
+            cancelActiveStream();
+            bindWholeBlobVideo(scene, portal, gen);
+          },
+        });
+        return;
+      } catch {
+        cancelActiveStream();
+        // Fall through cleanly to whole-Blob path
+      }
+    }
+
+    const alreadyDecrypted = Boolean(portal.resolvedVideoUrl);
+    diagLog(`BIND #${scene.id} cached=${alreadyDecrypted}`);
+    if (!alreadyDecrypted) {
+      controlsBar.style.display = 'none';
+      frame.classList.add('is-loading-blob');
+      decryptingLabel.textContent = 'Loading video…';
+      decryptingPill.classList.add('is-visible');
+    } else {
+      frame.classList.remove('is-loading-blob');
+      decryptingPill.classList.remove('is-visible');
+      controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
+    }
+
+    await bindWholeBlobVideo(scene, portal, gen);
+  }
+
   async function bindFallbackImage(scene, portal) {
     const gen = ++bindGen;
+    cancelActiveStream();
     currentSceneId = scene.id;
     currentSceneRef = scene;
     currentMode = 'image';
@@ -423,8 +484,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     const videoNeedsRebind =
       isVideo &&
       (currentSceneId !== activeScene.id ||
-        (activePortal.resolvedVideoUrl && video.dataset.srcUrl !== activePortal.resolvedVideoUrl) ||
-        (!activePortal.resolvedVideoUrl && video.dataset.srcUrl));
+        (!activeStream && activePortal.resolvedVideoUrl && video.dataset.srcUrl !== activePortal.resolvedVideoUrl) ||
+        (!activeStream && !activePortal.resolvedVideoUrl && video.dataset.srcUrl));
 
     if (videoNeedsRebind) {
       bindVideoScene(activeScene, activePortal);
@@ -470,7 +531,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     isOverlayVisible = true;
     isOverlayOpaque = alpha >= 0.99;
 
-    if (isVideo && alpha > 0.65 && !userPaused && !playPending && video.paused && video.dataset.srcUrl) {
+    const canAttemptPlay = activeStream ? streamReady : Boolean(video.dataset.srcUrl);
+    if (isVideo && alpha > 0.65 && !userPaused && !playPending && video.paused && canAttemptPlay) {
       playPending = true;
       const playGen = bindGen;
       video.play().then(() => {

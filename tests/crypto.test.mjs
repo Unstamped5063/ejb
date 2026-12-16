@@ -16,6 +16,7 @@ import { createEncryptedDataSource } from '../src/data/encryptedAdapter.js';
 import {
   createEncryptionSession,
   encryptAsset,
+  encryptChunkedAsset,
   encryptManifest,
   generateOpaqueAssetId,
 } from '../scripts/pipeline/cryptoNode.mjs';
@@ -475,4 +476,68 @@ test('MediaVault downloads large videos in resumable 256KB HTTP 206 Range chunks
   const decrypted = new Uint8Array(await urlApi.live.get(blobUrl).arrayBuffer());
   assert.deepEqual(decrypted, plainVideo);
   vault.dispose();
+});
+
+test('encryptChunkedAsset + MediaVault.getStreamChunkBytes decrypts individual chunks and rejects chunk swapping', async () => {
+  const session = await createEncryptionSession(PASSPHRASE);
+  const videoId = generateOpaqueAssetId();
+  const c0 = new Uint8Array([0, 0, 0, 1, 10, 20, 30]);
+  const c1 = new Uint8Array([0, 0, 0, 2, 40, 50, 60, 70]);
+  const c2 = new Uint8Array([0, 0, 0, 3, 80, 90]);
+
+  const { buffer: encFile, chunks } = await encryptChunkedAsset([c0, c1, c2], session, videoId);
+  assert.equal(chunks.length, 3);
+
+  const storyEnc = await encryptManifest({ version: 1, scenes: [] }, session);
+  const rangesRequested = [];
+  const mockFetch = async (url, init) => {
+    if (url.endsWith('story.enc')) {
+      return { ok: true, status: 200, async arrayBuffer() { return storyEnc.slice().buffer; } };
+    }
+    const m = (init?.headers?.Range || '').match(/^bytes=(\d+)-(\d+)$/);
+    assert.ok(m);
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    rangesRequested.push([start, end]);
+    const slice = encFile.subarray(start, end + 1);
+    return {
+      ok: true,
+      status: 206,
+      headers: { get: (k) => (k.toLowerCase() === 'content-range' ? `bytes ${start}-${end}/${encFile.byteLength}` : null) },
+      async arrayBuffer() { return slice.slice().buffer; },
+    };
+  };
+
+  const urlApi = createTrackedUrlApi();
+  const vault = new MediaVault({
+    basePath: '/encrypted',
+    fetchImpl: mockFetch,
+    urlApi,
+    registerUnloadHooks: false,
+  });
+  await vault.unlock(PASSPHRASE);
+
+  // Decrypt ONLY chunk 0 (single small Range request, never downloads chunks 1 & 2!)
+  const dec0 = await vault.getStreamChunkBytes(videoId, 0, chunks[0]);
+  assert.deepEqual(dec0, c0);
+  assert.equal(vault.hasCachedStreamChunk(videoId, 0), true);
+  assert.equal(vault.hasCachedStreamChunk(videoId, 1), false);
+  assert.equal(rangesRequested.length, 1);
+
+  // Chunk-swapping attack (passing chunk 1 bytes under chunkIndex 2) MUST fail GCM AAD authentication!
+  await assert.rejects(
+    () => vault.getStreamChunkBytes(videoId, 2, chunks[1]),
+    (err) => err instanceof DecryptionError && err.code === 'AUTH_FAILED'
+  );
+
+  // Whole-Blob fallback assembles all 3 chunks cleanly (reusing cached chunk 0!)
+  const blobUrl = await vault.getChunkedAssetBlobUrl(videoId, 'video/mp4', chunks);
+  assert.equal(rangesRequested.length, 4); // 1 (c0) + 1 (failed swap) + 2 (c1, c2) -> c0 reused!
+  const full = new Uint8Array(await urlApi.live.get(blobUrl).arrayBuffer());
+  assert.deepEqual(full, new Uint8Array([...c0, ...c1, ...c2]));
+
+  // Dispose zeroes & clears cached plaintext chunks
+  vault.dispose();
+  assert.equal(vault.hasCachedStreamChunk(videoId, 0), false);
+  assert.equal(dec0.every((b) => b === 0), true, 'Plaintext stream chunk must be zeroed on dispose');
 });

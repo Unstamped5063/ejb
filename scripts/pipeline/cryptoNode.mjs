@@ -99,10 +99,10 @@ export async function encryptManifest(manifestObject, session) {
 }
 
 /**
- * Encrypts one binary media asset into a v1 "EJB1" asset envelope with
- * its own unique 32-byte HKDF salt, unique 96-bit GCM IV, and assetId-bound AAD.
+ * Encrypts one binary media asset (or one stream chunk) into a v1 "EJB1" asset envelope with
+ * its own unique 32-byte HKDF salt, unique 96-bit GCM IV, and assetId(+chunkIndex)-bound AAD.
  */
-export async function encryptAsset(plainBytesInput, session, assetId) {
+export async function encryptAsset(plainBytesInput, session, assetId, chunkIndex = null) {
   assertValidAssetId(assetId);
   const plainBytes = toUint8Array(plainBytesInput);
   const assetSalt = randomBytes(SALT_BYTES);
@@ -111,7 +111,7 @@ export async function encryptAsset(plainBytesInput, session, assetId) {
   const header = buildAssetHeader({ assetSalt, iv });
   const assetKey = await deriveAssetAesKey(session.masterKey, {
     assetSalt,
-    info: buildAssetHkdfInfo(assetId),
+    info: buildAssetHkdfInfo(assetId, chunkIndex),
     usages: ['encrypt'],
   });
 
@@ -119,7 +119,7 @@ export async function encryptAsset(plainBytesInput, session, assetId) {
     {
       name: 'AES-GCM',
       iv,
-      additionalData: buildAssetAad(header, assetId),
+      additionalData: buildAssetAad(header, assetId, chunkIndex),
       tagLength: 128,
     },
     assetKey,
@@ -127,4 +127,36 @@ export async function encryptAsset(plainBytesInput, session, assetId) {
   );
 
   return concatBytes(header, new Uint8Array(encryptedBuffer));
+}
+
+/**
+ * Encrypts an ordered list of streaming video segments into a single opaque .enc file
+ * made of independently authenticated EJB1 envelopes, returning the concatenated buffer
+ * plus the private [offset, byteLength] index table to store inside encrypted story.enc.
+ */
+export async function encryptChunkedAsset(plainChunks, session, assetId) {
+  assertValidAssetId(assetId);
+  if (!Array.isArray(plainChunks) || plainChunks.length === 0) {
+    throw new Error('encryptChunkedAsset requires at least one plaintext chunk.');
+  }
+
+  const encryptedChunks = [];
+  const chunks = [];
+  let totalBytes = 0;
+
+  for (let i = 0; i < plainChunks.length; i++) {
+    const enc = await encryptAsset(plainChunks[i], session, assetId, i);
+    chunks.push([totalBytes, enc.byteLength]);
+    encryptedChunks.push(enc);
+    totalBytes += enc.byteLength;
+  }
+
+  const buffer = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const enc of encryptedChunks) {
+    buffer.set(enc, offset);
+    offset += enc.byteLength;
+  }
+
+  return { buffer, chunks };
 }

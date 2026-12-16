@@ -152,7 +152,10 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, preset = 'slow
     : Math.min(30, Math.max(24, Math.round(probe.avgFps)));
 
   // Strip ALL container/stream metadata, chapters, timed metadata (e.g. Apple/Pixel GPS, mett streams),
-  // and ffmpeg encoder tags.
+  // and ffmpeg encoder tags. Produce clean 2-second keyframe-aligned fragmented MP4 (fMP4)
+  // using Main@L4.0 (avc1.4d4028) + AAC-LC (mp4a.40.2) for instant MSE/ManagedMediaSource streaming
+  // AND standard whole-Blob MP4 fallback.
+  const gopFrames = targetFps * 2; // 2-second independent fragments (~180-250 KB each)
   args.push(
     '-map_metadata', '-1',
     '-map_chapters', '-1',
@@ -162,17 +165,20 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, preset = 'slow
     '-vf', vf,
     '-fps_mode', 'cfr',
     '-r', String(targetFps),
+    '-g', String(gopFrames),
+    '-keyint_min', String(gopFrames),
+    '-sc_threshold', '0',
     '-c:v', 'libx264',
     '-preset', preset,
     '-crf', String(crf),
-    '-profile:v', 'high',
+    '-profile:v', 'main',
     '-level:v', '4.0',
     '-pix_fmt', 'yuv420p',
     '-colorspace', 'bt709',
     '-color_primaries', 'bt709',
     '-color_trc', 'bt709',
     '-max_muxing_queue_size', '1024',
-    '-movflags', '+faststart'
+    '-movflags', '+frag_keyframe+empty_moov+default_base_moof'
   );
 
   if (keepAudio && probe.hasAudio) {
@@ -182,6 +188,46 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, preset = 'slow
   args.push(outputPath);
 
   await execFileAsync(ffmpegPath, args, { maxBuffer: 16 * 1024 * 1024 });
+}
+
+/**
+ * Splits a fragmented MP4 (fMP4) buffer into streamable chunks where:
+ *  - chunk[0] = ftyp + moov (init) + first moof/mdat fragment (~200 KB: 1 HTTP Range -> instant playback!)
+ *  - chunk[1..N] = subsequent 2-second moof/mdat fragments (~200 KB each)
+ * Concatenating all chunks reproduces the exact original fMP4 buffer byte-for-byte.
+ */
+export function splitFmp4StreamChunks(buffer) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  const boxes = [];
+  let off = 0;
+  while (off + 8 <= buf.length) {
+    let size = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString('ascii');
+    if (size === 1 && off + 16 <= buf.length) {
+      size = Number(buf.readBigUInt64BE(off + 8));
+    }
+    if (size < 8 || off + size > buf.length) break;
+    boxes.push({ type, start: off, end: off + size });
+    off += size;
+  }
+
+  const moofOffsets = boxes.filter((b) => b.type === 'moof').map((b) => b.start);
+  if (moofOffsets.length === 0) {
+    return [new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)];
+  }
+
+  // Merge init (0..moof[0]) with first fragment (moof[0]..moof[1]) so a single chunk starts playback
+  const chunks = [];
+  const firstEnd = moofOffsets.length > 1 ? moofOffsets[1] : buf.length;
+  chunks.push(new Uint8Array(buf.buffer, buf.byteOffset, firstEnd));
+
+  for (let i = 1; i < moofOffsets.length; i++) {
+    const start = moofOffsets[i];
+    const end = i + 1 < moofOffsets.length ? moofOffsets[i + 1] : buf.length;
+    chunks.push(new Uint8Array(buf.buffer, buf.byteOffset + start, end - start));
+  }
+
+  return chunks;
 }
 
 async function extractPosterWebp(transcodedVideoPath, duration) {
@@ -307,6 +353,10 @@ export async function optimizeVideoFile(filePath, {
     verifyStrippedVideoMetadata(outProbe);
 
     const videoBuffer = await fs.readFile(outPath);
+    const streamChunks = splitFmp4StreamChunks(videoBuffer);
+    const mimeCodec = outProbe.hasAudio
+      ? 'video/mp4; codecs="avc1.4d4028, mp4a.40.2"'
+      : 'video/mp4; codecs="avc1.4d4028"';
     const poster = generatePoster
       ? await extractPosterWebp(outPath, outProbe.duration)
       : null;
@@ -314,6 +364,8 @@ export async function optimizeVideoFile(filePath, {
     return {
       buffer: videoBuffer,
       mimeType: 'video/mp4',
+      mimeCodec,
+      streamChunks,
       width: outProbe.width,
       height: outProbe.height,
       aspect: Number((outProbe.width / outProbe.height).toFixed(4)),

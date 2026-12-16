@@ -171,10 +171,11 @@ export async function decryptManifestBytes(envelopeBytes, passphrase) {
 }
 
 /**
- * Decrypts and authenticates an individual media .enc blob into raw plaintext bytes.
- * Binds assetId into both HKDF info and GCM AAD to prevent asset-swapping attacks.
+ * Decrypts and authenticates an individual media .enc blob (or one stream chunk)
+ * into raw plaintext bytes. Binds assetId (and optional chunkIndex) into both
+ * HKDF info and GCM AAD to prevent asset-swapping and chunk-reordering attacks.
  */
-export async function decryptAssetBytes(envelopeBytes, masterKey, assetId) {
+export async function decryptAssetBytes(envelopeBytes, masterKey, assetId, chunkIndex = null) {
   const subtle = getSubtleCrypto();
   assertValidAssetId(assetId);
   if (!masterKey) {
@@ -184,7 +185,7 @@ export async function decryptAssetBytes(envelopeBytes, masterKey, assetId) {
   const envelope = parseAssetEnvelope(envelopeBytes);
   const assetKey = await deriveAssetAesKey(masterKey, {
     assetSalt: envelope.assetSalt,
-    info: buildAssetHkdfInfo(assetId),
+    info: buildAssetHkdfInfo(assetId, chunkIndex),
     usages: ['decrypt'],
   });
 
@@ -193,7 +194,7 @@ export async function decryptAssetBytes(envelopeBytes, masterKey, assetId) {
       {
         name: 'AES-GCM',
         iv: envelope.iv,
-        additionalData: buildAssetAad(envelope.headerBytes, assetId),
+        additionalData: buildAssetAad(envelope.headerBytes, assetId, chunkIndex),
         tagLength: 128,
       },
       assetKey,
