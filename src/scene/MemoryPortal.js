@@ -253,7 +253,13 @@ export class MemoryPortal {
     this.planeMat.uniforms.uAspect.value = this.mediaAspect;
   }
 
-  ensureLoaded(camera, focusDistance, maxAnisotropy = 4, viewportHeight = window.innerHeight) {
+  ensureLoaded(
+    camera,
+    focusDistance,
+    maxAnisotropy = 4,
+    viewportHeight = window.innerHeight,
+    { isMobile = false } = {}
+  ) {
     if (this.loadState === 'loaded' || this.loadState === 'fallback') {
       return Promise.resolve();
     }
@@ -267,11 +273,11 @@ export class MemoryPortal {
       try {
         if (this.sceneData.mediaType === 'video') {
           if (this.sceneData.hasPoster && this.sceneData.loadPosterUrl) {
-            const posterUrl = await this.sceneData.loadPosterUrl();
+            const posterUrl = this.resolvedMediaUrl || (await this.sceneData.loadPosterUrl());
             if (gen !== this.loadGen) return;
             if (posterUrl) {
               this.resolvedMediaUrl = posterUrl;
-              await this.loadImageTexture(posterUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight);
+              await this.loadImageTexture(posterUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight, isMobile);
               return;
             }
           }
@@ -281,19 +287,15 @@ export class MemoryPortal {
             await this.captureVideoPoster(videoUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight);
           }
         } else {
-          const mediaUrl = await this.sceneData.loadMediaUrl();
+          const mediaUrl = this.resolvedMediaUrl || (await this.sceneData.loadMediaUrl());
           if (gen !== this.loadGen) return;
           this.resolvedMediaUrl = mediaUrl;
-          await this.loadImageTexture(mediaUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight);
+          await this.loadImageTexture(mediaUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight, isMobile);
         }
       } catch (err) {
         if (gen !== this.loadGen) return;
-        if (err?.code === 'ABORTED') {
-          this.loadState = 'idle';
-          return;
-        }
-        this.needsDomFallback = this.sceneData.mediaType !== 'video';
-        this.loadState = this.sceneData.mediaType === 'video' ? 'loaded' : 'fallback';
+        // Reset to idle on transient fetch/decode errors so approaching the scene retries cleanly
+        this.loadState = 'idle';
       } finally {
         if (this.loadPromise === promise) {
           this.loadPromise = null;
@@ -303,6 +305,25 @@ export class MemoryPortal {
 
     this.loadPromise = promise;
     return promise;
+  }
+
+  /**
+   * Quietly downloads & decrypts the photo/poster Blob URL into MediaVault RAM
+   * without uploading a GPU texture yet (so scrolling ahead is instant at 0 VRAM cost).
+   */
+  async prefetchBlobOnly() {
+    if (this.resolvedMediaUrl) return this.resolvedMediaUrl;
+    if (this.sceneData.mediaType === 'video') {
+      if (this.sceneData.hasPoster && this.sceneData.loadPosterUrl) {
+        const posterUrl = await this.sceneData.loadPosterUrl();
+        if (posterUrl) this.resolvedMediaUrl = posterUrl;
+        return posterUrl;
+      }
+      return null;
+    }
+    const url = await this.sceneData.loadMediaUrl();
+    if (url) this.resolvedMediaUrl = url;
+    return url;
   }
 
   /**
@@ -343,7 +364,7 @@ export class MemoryPortal {
     }
   }
 
-  loadImageTexture(url, camera, focusDistance, maxAnisotropy, gen, viewportHeight = window.innerHeight) {
+  loadImageTexture(url, camera, focusDistance, maxAnisotropy, gen, viewportHeight = window.innerHeight, isMobile = false) {
     return new Promise((resolve) => {
       const img = new Image();
       img.decoding = 'async';
@@ -367,8 +388,15 @@ export class MemoryPortal {
         }
         const tex = new THREE.Texture(img);
         tex.colorSpace = THREE.SRGBColorSpace;
-        tex.anisotropy = maxAnisotropy;
-        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        if (isMobile) {
+          // Disable mipmap pyramid on mobile to save ~33% GPU VRAM and avoid upload hitching
+          tex.generateMipmaps = false;
+          tex.minFilter = THREE.LinearFilter;
+          tex.anisotropy = 1;
+        } else {
+          tex.anisotropy = maxAnisotropy;
+          tex.minFilter = THREE.LinearMipmapLinearFilter;
+        }
         tex.magFilter = THREE.LinearFilter;
         tex.needsUpdate = true;
 
@@ -385,8 +413,13 @@ export class MemoryPortal {
           resolve();
           return;
         }
-        this.needsDomFallback = this.sceneData.mediaType !== 'video';
-        this.loadState = 'fallback';
+        // Only fall back to DOM <img> if we have a valid resolved URL; otherwise reset to idle for retry
+        if (this.resolvedMediaUrl && this.sceneData.mediaType !== 'video') {
+          this.needsDomFallback = true;
+          this.loadState = 'fallback';
+        } else {
+          this.loadState = 'idle';
+        }
         resolve();
       };
 
@@ -465,24 +498,32 @@ export class MemoryPortal {
     });
   }
 
-  releaseTexture() {
+  /**
+   * Frees only the heavy uncompressed WebGL GPU texture (~10-15 MB VRAM) while keeping
+   * the compact decrypted Blob URL warm in MediaVault RAM for zero-wait scrolling.
+   */
+  releaseGpuTexture() {
     this.loadGen++;
     this.loadPromise = null;
-    this.videoGen++;
-    this.videoLoadPromise = null;
     if (this.texture) {
       this.texture.dispose();
       this.texture = null;
       this.planeMat.uniforms.uTexture.value = null;
       this.planeMat.uniforms.uHasTexture.value = 0;
     }
+    this.needsDomFallback = false;
+    this.loadState = 'idle';
+  }
+
+  releaseTexture() {
+    this.releaseGpuTexture();
+    this.videoGen++;
+    this.videoLoadPromise = null;
     if (this.sceneData.releaseMediaUrl) {
       this.sceneData.releaseMediaUrl();
     }
     this.resolvedMediaUrl = null;
     this.resolvedVideoUrl = null;
-    this.needsDomFallback = false;
-    this.loadState = 'idle';
   }
 
   update(time, focus, opacity, atmosphere, hideInterior = false) {

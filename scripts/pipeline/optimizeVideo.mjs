@@ -69,7 +69,9 @@ export async function probeVideo(filePath) {
     colorSpace.startsWith('bt2020');
 
   const duration = Number(info.format?.duration || videoStream.duration || 0);
-  const fps = parseFrameRate(videoStream.avg_frame_rate || videoStream.r_frame_rate);
+  const avgFps = parseFrameRate(videoStream.avg_frame_rate);
+  const rFps = parseFrameRate(videoStream.r_frame_rate);
+  const fps = avgFps || rFps;
 
   return {
     codec: videoStream.codec_name,
@@ -81,6 +83,8 @@ export async function probeVideo(filePath) {
     colorSpace,
     isHdr,
     fps,
+    avgFps,
+    rFps,
     duration,
     hasAudio: Boolean(audioStream),
     streamCount: streams.length,
@@ -141,6 +145,12 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, maxDimension, 
     args.push('-an');
   }
 
+  // Normalize all phone VFR clips (including Pixel/iPhone 120Hz r_frame_rate VFR)
+  // to strict <=30 fps CFR so mobile hardware H.264 L4.0 decoders never choke or bloat size.
+  const targetFps = (probe.avgFps > 30.5 || probe.rFps > 30.5 || probe.avgFps <= 0)
+    ? 30
+    : Math.min(30, Math.max(24, Math.round(probe.avgFps)));
+
   // Strip ALL container/stream metadata, chapters, timed metadata (e.g. Apple/Pixel GPS, mett streams),
   // and ffmpeg encoder tags.
   args.push(
@@ -150,11 +160,13 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, maxDimension, 
     '-flags:v', '+bitexact',
     '-flags:a', '+bitexact',
     '-vf', vf,
+    '-fps_mode', 'cfr',
+    '-r', String(targetFps),
     '-c:v', 'libx264',
     '-preset', 'medium',
     '-crf', String(crf),
     '-profile:v', 'high',
-    '-level:v', '4.1',
+    '-level:v', '4.0',
     '-pix_fmt', 'yuv420p',
     '-colorspace', 'bt709',
     '-color_primaries', 'bt709',
@@ -162,11 +174,6 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, maxDimension, 
     '-max_muxing_queue_size', '1024',
     '-movflags', '+faststart'
   );
-
-  // Cap ultra-high frame-rate phone clips (60fps/120fps) to 30fps for lean mobile bandwidth
-  if (probe.fps > 35) {
-    args.push('-r', '30');
-  }
 
   if (keepAudio && probe.hasAudio) {
     args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000');
@@ -289,6 +296,11 @@ export async function optimizeVideoFile(filePath, {
     if (outProbe.codec !== 'h264' || outProbe.pixFmt !== 'yuv420p') {
       throw new Error(
         `Transcode verification failed: expected h264/yuv420p, got ${outProbe.codec}/${outProbe.pixFmt}.`
+      );
+    }
+    if (outProbe.fps > 30.5 || outProbe.rFps > 30.5) {
+      throw new Error(
+        `Transcode verification failed: expected <=30 fps CFR for mobile H.264 compatibility, got avg=${outProbe.fps}/r=${outProbe.rFps}.`
       );
     }
     verifyStrippedVideoMetadata(outProbe);

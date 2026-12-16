@@ -42,7 +42,9 @@ export function createFallbackView({
   root.appendChild(list);
 
   const entries = [];
+  const isTouchDevice = () => window.matchMedia('(pointer: coarse)').matches;
   let preferSound = true;
+  let userUnlockedAudio = false;
   let destroyed = false;
 
   function applyObjectPosition(el, objectPosition) {
@@ -72,8 +74,21 @@ export function createFallbackView({
     item.soundBtn.setAttribute('aria-pressed', String(isUnmuted));
   }
 
+  function showItemPlayPrompt(item, show) {
+    if (!item.tapIndicator) return;
+    if (show) {
+      clearTimeout(item.indicatorTimer);
+      item.tapIndicator.textContent = '▶';
+      item.tapIndicator.classList.remove('is-flashing');
+      item.tapIndicator.classList.add('is-paused-prompt');
+    } else {
+      item.tapIndicator.classList.remove('is-paused-prompt');
+    }
+  }
+
   function flashItemTapIndicator(item, symbol) {
     if (!item.tapIndicator) return;
+    item.tapIndicator.classList.remove('is-paused-prompt');
     item.tapIndicator.textContent = symbol;
     item.tapIndicator.classList.add('is-flashing');
     clearTimeout(item.indicatorTimer);
@@ -86,21 +101,31 @@ export function createFallbackView({
     const vid = item.mediaEl;
     if (!vid.src || item.userPaused) return;
     const playGen = item.gen;
-    vid.muted = !(vid.dataset.hasAudio === 'true' && preferSound);
+    const shouldTryUnmuted = vid.dataset.hasAudio === 'true' && preferSound && (!isTouchDevice() || userUnlockedAudio);
+    vid.muted = !shouldTryUnmuted;
     syncItemSoundUi(item);
     vid.play().then(() => {
       if (destroyed || playGen !== item.gen || !item.article.classList.contains('is-in-view')) {
         vid.pause();
         return;
       }
+      showItemPlayPrompt(item, false);
       syncItemSoundUi(item);
     }).catch((err) => {
       if (err?.name === 'AbortError' || destroyed || playGen !== item.gen || !item.article.classList.contains('is-in-view') || item.userPaused) {
         return;
       }
-      vid.muted = true;
-      syncItemSoundUi(item);
-      vid.play().catch(() => {});
+      if (!vid.muted) {
+        vid.muted = true;
+        syncItemSoundUi(item);
+        vid.play().then(() => showItemPlayPrompt(item, false)).catch(() => {
+          item.userPaused = true;
+          showItemPlayPrompt(item, true);
+        });
+      } else {
+        item.userPaused = true;
+        showItemPlayPrompt(item, true);
+      }
     });
   }
 
@@ -153,12 +178,13 @@ export function createFallbackView({
     }
   }
 
-  function releaseEntryMedia(item) {
-    if (item.state === 'idle') return;
+  function releaseEntryMedia(item, { revokeVault = false } = {}) {
+    if (item.state === 'idle' && !revokeVault) return;
     item.gen++;
     item.state = 'idle';
     item.userPaused = false;
     clearTimeout(item.indicatorTimer);
+    showItemPlayPrompt(item, false);
     item.mediaWrap.classList.remove('is-loading', 'is-ready');
     if (item.decryptingPill) {
       item.decryptingPill.classList.remove('is-visible');
@@ -173,7 +199,7 @@ export function createFallbackView({
       item.mediaEl.removeAttribute('src');
     }
 
-    if (item.scene.releaseMediaUrl) {
+    if (revokeVault && item.scene.releaseMediaUrl) {
       item.scene.releaseMediaUrl();
     }
   }
@@ -276,7 +302,7 @@ export function createFallbackView({
       video.muted = true;
       video.setAttribute('muted', '');
       video.loop = true;
-      video.preload = 'metadata';
+      video.preload = 'auto';
       video.dataset.hasAudio = String(Boolean(scene.hasAudio));
       video.className = 'fallback-video';
       applyObjectPosition(video, scene.objectPosition);
@@ -289,7 +315,18 @@ export function createFallbackView({
         if (!video.src) return;
         if (video.paused) {
           item.userPaused = false;
-          video.play().catch(() => {});
+          showItemPlayPrompt(item, false);
+          if (scene.hasAudio && preferSound) {
+            userUnlockedAudio = true;
+            video.muted = false;
+            video.volume = 1;
+            syncItemSoundUi(item);
+          }
+          video.play().then(() => syncItemSoundUi(item)).catch(() => {
+            video.muted = true;
+            syncItemSoundUi(item);
+            video.play().catch(() => {});
+          });
           flashItemTapIndicator(item, '▶');
         } else {
           item.userPaused = true;
@@ -321,11 +358,13 @@ export function createFallbackView({
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           preferSound = video.muted;
+          if (preferSound) userUnlockedAudio = true;
           video.muted = !preferSound;
           if (!video.muted) video.volume = 1;
           syncItemSoundUi(item);
           if (video.src) {
             item.userPaused = false;
+            showItemPlayPrompt(item, false);
             video.play().then(() => syncItemSoundUi(item)).catch(() => {});
           }
         });
@@ -371,6 +410,21 @@ export function createFallbackView({
   const startIndex = Math.max(0, Math.min(Math.max(0, entries.length - 1), initialSceneIndex));
   if (entries.length > 0) {
     syncProgressiveWindow(startIndex);
+    // Quietly pre-decrypt upcoming photos and videos into MediaVault RAM so 2D Calm never waits
+    setTimeout(async () => {
+      for (let i = startIndex; i < entries.length && !destroyed; i++) {
+        const sc = entries[i].scene;
+        try {
+          if (sc.mediaType === 'video' && sc.hasPoster && sc.loadPosterUrl) {
+            await sc.loadPosterUrl();
+          }
+          if (!destroyed) await sc.loadMediaUrl();
+        } catch {
+          // Retry lazily when scrolled into view
+        }
+        await new Promise((r) => setTimeout(r, 90));
+      }
+    }, 500);
   }
 
   const footer = document.createElement('footer');
@@ -412,7 +466,7 @@ export function createFallbackView({
       preloadObserver.disconnect();
       playObserver.disconnect();
       for (const item of entries) {
-        releaseEntryMedia(item);
+        releaseEntryMedia(item, { revokeVault: true });
       }
       root.remove();
     },

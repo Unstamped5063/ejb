@@ -15,7 +15,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
         webkit-playsinline
         muted
         loop
-        preload="metadata"
+        preload="auto"
       ></video>
       <img class="projected-fallback-img" alt="" decoding="async" />
       <div class="video-decrypting-pill" aria-live="polite">
@@ -53,11 +53,14 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   const progressTrack = layer.querySelector('.video-progress-track');
   const progressFill = layer.querySelector('.video-progress-fill');
 
+  const isTouchDevice = () => window.matchMedia('(pointer: coarse)').matches;
+
   let currentSceneId = null;
   let currentSceneRef = null;
   let currentMode = null; // 'video' | 'image' | null
   let activePortalRef = null;
   let userPrefersSound = true;
+  let userUnlockedAudio = false;
   let userPaused = false;
   let playPending = false;
   let isOverlayVisible = false;
@@ -102,7 +105,19 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     soundPill.setAttribute('aria-pressed', String(isUnmuted));
   }
 
+  function showPlayPrompt(show) {
+    if (show) {
+      clearTimeout(indicatorTimer);
+      tapIndicator.textContent = '▶';
+      tapIndicator.classList.remove('is-flashing');
+      tapIndicator.classList.add('is-paused-prompt');
+    } else {
+      tapIndicator.classList.remove('is-paused-prompt');
+    }
+  }
+
   function flashTapIndicator(symbol) {
+    tapIndicator.classList.remove('is-paused-prompt');
     tapIndicator.textContent = symbol;
     tapIndicator.classList.add('is-flashing');
     clearTimeout(indicatorTimer);
@@ -114,6 +129,9 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   soundPill.addEventListener('click', (e) => {
     e.stopPropagation();
     userPrefersSound = video.muted;
+    if (userPrefersSound) {
+      userUnlockedAudio = true;
+    }
     video.muted = !userPrefersSound;
     if (!video.muted) {
       video.volume = 1;
@@ -123,14 +141,28 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     // reliably attaches the audio session even if unmuting paused playback.
     if (video.dataset.srcUrl) {
       userPaused = false;
+      showPlayPrompt(false);
       video.play().then(() => syncSoundUi()).catch(() => {});
     }
   });
 
   video.addEventListener('click', () => {
+    if (!video.dataset.srcUrl) return;
     if (video.paused) {
       userPaused = false;
-      video.play().catch(() => {});
+      showPlayPrompt(false);
+      // Tapping a play-prompted video on mobile also unlocks sound gracefully
+      if (currentSceneRef?.hasAudio && userPrefersSound) {
+        userUnlockedAudio = true;
+        video.muted = false;
+        video.volume = 1;
+        syncSoundUi();
+      }
+      video.play().then(() => syncSoundUi()).catch(() => {
+        video.muted = true;
+        syncSoundUi();
+        video.play().catch(() => {});
+      });
       flashTapIndicator('▶');
     } else {
       userPaused = true;
@@ -155,7 +187,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   const markVideoFrameReady = () => {
     if (video.readyState >= 2 && video.videoWidth > 0) {
       mediaHasFrame = true;
-      frame.classList.remove('is-decrypting');
+      frame.classList.remove('is-loading-blob');
       decryptingPill.classList.remove('is-visible');
       if (currentSceneRef?.hasAudio) {
         controlsBar.style.display = 'flex';
@@ -164,10 +196,17 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   };
   video.addEventListener('loadeddata', markVideoFrameReady);
   video.addEventListener('canplay', markVideoFrameReady);
+  video.addEventListener('playing', () => {
+    mediaHasFrame = true;
+    showPlayPrompt(false);
+    frame.classList.remove('is-loading-blob');
+    decryptingPill.classList.remove('is-visible');
+  });
 
   video.addEventListener('error', () => {
-    frame.classList.remove('is-decrypting');
+    frame.classList.remove('is-loading-blob');
     decryptingPill.classList.remove('is-visible');
+    showPlayPrompt(false);
     mediaHasFrame = false;
     if (currentMode === 'video' && video.dataset.srcUrl) {
       codecNotice.classList.add('is-visible');
@@ -176,7 +215,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
   fallbackImg.addEventListener('load', () => {
     mediaHasFrame = fallbackImg.naturalWidth > 0;
-    frame.classList.remove('is-decrypting');
+    frame.classList.remove('is-loading-blob');
     if (fallbackImg.naturalWidth > 0 && fallbackImg.naturalHeight > 0 && activePortalRef) {
       activePortalRef.mediaAspect = fallbackImg.naturalWidth / fallbackImg.naturalHeight;
       if (onAspectUpdated) onAspectUpdated(activePortalRef);
@@ -193,6 +232,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   function clearVideoSource() {
     playPending = false;
     mediaHasFrame = false;
+    showPlayPrompt(false);
     video.pause();
     video.removeAttribute('src');
     delete video.dataset.srcUrl;
@@ -207,7 +247,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       video.pause();
     }
     decryptingPill.classList.remove('is-visible');
-    frame.classList.remove('is-decrypting');
+    frame.classList.remove('is-loading-blob');
+    showPlayPrompt(false);
     if (lastOpacity !== '0') {
       lastOpacity = '0';
       frame.style.opacity = '0';
@@ -232,23 +273,29 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     currentMode = 'video';
     userPaused = false;
     mediaHasFrame = false;
+    showPlayPrompt(false);
     progressFill.style.width = '0%';
 
     fallbackImg.style.display = 'none';
     codecNotice.classList.remove('is-visible');
     video.style.display = 'block';
     applyObjectPosition(video, scene.objectPosition);
-    controlsBar.style.display = 'none';
     progressTrack.style.display = 'block';
-    frame.classList.add('is-decrypting');
 
-    // Show already-decrypted WebP poster seamlessly while full video decrypts
+    // Show already-decrypted WebP poster seamlessly on <video>
     if (portal.resolvedMediaUrl) {
       video.poster = portal.resolvedMediaUrl;
     }
 
-    if (!portal.resolvedVideoUrl) {
+    const alreadyDecrypted = Boolean(portal.resolvedVideoUrl);
+    if (!alreadyDecrypted) {
+      controlsBar.style.display = 'none';
+      frame.classList.add('is-loading-blob');
       decryptingPill.classList.add('is-visible');
+    } else {
+      frame.classList.remove('is-loading-blob');
+      decryptingPill.classList.remove('is-visible');
+      controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
     }
 
     let url = null;
@@ -256,7 +303,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       url = portal.resolvedVideoUrl || (await portal.ensureVideoLoaded());
     } catch (err) {
       if (gen !== bindGen || currentSceneId !== scene.id) return;
-      frame.classList.remove('is-decrypting');
+      frame.classList.remove('is-loading-blob');
       decryptingPill.classList.remove('is-visible');
       if (err?.code !== 'ABORTED') {
         codecNotice.classList.add('is-visible');
@@ -266,9 +313,21 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
     if (gen !== bindGen || currentSceneId !== scene.id || !url) return;
 
+    // Immediately clear loading pill & reveal <video> (never gate visibility on loadeddata,
+    // because mobile browsers defer decoding invisible videos!).
+    frame.classList.remove('is-loading-blob');
+    decryptingPill.classList.remove('is-visible');
+    controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
+
     if (portal.resolvedMediaUrl && video.poster !== portal.resolvedMediaUrl) {
       video.poster = portal.resolvedMediaUrl;
     }
+
+    // On mobile touch browsers, start muted before the user's first sound tap for instant
+    // zero-rejection inline autoplay; once tapped, reuse the gesture-unlocked element.
+    const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
+    video.muted = !shouldTryUnmuted;
+    syncSoundUi();
 
     if (video.dataset.srcUrl !== url) {
       video.dataset.srcUrl = url;
@@ -277,9 +336,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     } else if (video.readyState >= 2) {
       markVideoFrameReady();
     }
-
-    video.muted = !(scene.hasAudio && userPrefersSound);
-    syncSoundUi();
   }
 
   async function bindFallbackImage(scene, portal) {
@@ -291,8 +347,9 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     if (!video.paused) video.pause();
 
     video.style.display = 'none';
-    frame.classList.remove('is-decrypting');
+    frame.classList.remove('is-loading-blob');
     decryptingPill.classList.remove('is-visible');
+    showPlayPrompt(false);
     codecNotice.classList.remove('is-visible');
     controlsBar.style.display = 'none';
     progressTrack.style.display = 'none';
@@ -395,6 +452,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
           video.pause();
           return;
         }
+        showPlayPrompt(false);
         syncSoundUi();
       }).catch((err) => {
         playPending = false;
@@ -405,7 +463,14 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
         if (!video.muted) {
           video.muted = true;
           syncSoundUi();
-          video.play().catch(() => {});
+          video.play().then(() => showPlayPrompt(false)).catch(() => {
+            // iOS Low Power Mode can block even muted autoplay: show a clean tap-to-play prompt
+            userPaused = true;
+            showPlayPrompt(true);
+          });
+        } else {
+          userPaused = true;
+          showPlayPrompt(true);
         }
       });
     }

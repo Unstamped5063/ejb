@@ -349,14 +349,14 @@ body.locked {
   will-change: transform, width, height, opacity;
 }
 
-.projected-media-frame.is-decrypting {
+.projected-media-frame.is-loading-blob {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
 }
 
-.projected-media-frame.is-decrypting .projected-video {
-  opacity: 0;
+.projected-media-frame.is-loading-blob .projected-video {
+  visibility: hidden;
 }
 
 .video-decrypting-pill {
@@ -463,7 +463,8 @@ body.locked {
   transition: opacity 0.28s ease, transform 0.28s ease;
 }
 
-.video-tap-indicator.is-flashing {
+.video-tap-indicator.is-flashing,
+.video-tap-indicator.is-paused-prompt {
   opacity: 1;
   transform: translate(-50%, -50%) scale(1);
 }

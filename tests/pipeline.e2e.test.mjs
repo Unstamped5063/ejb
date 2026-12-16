@@ -212,6 +212,7 @@ test('Video optimizer transcodes synthetic 10-bit HLG HDR HEVC to 8-bit SDR H.26
     assert.equal(outProbe.colorTransfer, 'bt709');
     assert.equal(outProbe.colorPrimaries, 'bt709');
     assert.equal(outProbe.isHdr, false);
+    assert.ok(outProbe.fps <= 30.5 && outProbe.rFps <= 30.5, `Expected <=30fps CFR, got avg=${outProbe.fps} r=${outProbe.rFps}`);
     assert.equal(outProbe.streamCount, 2, 'Only video + audio streams should remain');
     assert.equal(outProbe.formatTags.location, undefined);
     assert.equal(outProbe.formatTags['com.android.model'], undefined);
@@ -222,6 +223,31 @@ test('Video optimizer transcodes synthetic 10-bit HLG HDR HEVC to 8-bit SDR H.26
     assert.ok(result.poster.bytes > 1000 && result.poster.bytes < 200 * 1024);
     const posterMeta = await sharp(result.poster.buffer).metadata();
     assert.equal(posterMeta.exif, undefined);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Video optimizer normalizes 120fps / high-rate VFR phone clips to strict <=30fps CFR H.264', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ejb-vfr-'));
+  try {
+    const vfrPath = path.join(tmpDir, 'high-rate.mp4');
+    await execFileAsync(ffmpegPath, [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', 'testsrc2=size=720x1280:rate=120:duration=0.6',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      vfrPath,
+    ], { maxBuffer: 16 * 1024 * 1024 });
+
+    const rawProbe = await probeVideo(vfrPath);
+    assert.ok(rawProbe.rFps > 60, `Expected high-fps fixture, got ${rawProbe.rFps}`);
+
+    const result = await optimizeVideoFile(vfrPath, { keepAudio: false, generatePoster: false });
+    const outPath = path.join(tmpDir, 'out.mp4');
+    await fs.writeFile(outPath, result.buffer);
+    const outProbe = await probeVideo(outPath);
+    assert.equal(outProbe.codec, 'h264');
+    assert.ok(outProbe.fps <= 30.5 && outProbe.rFps <= 30.5, `Expected <=30fps CFR, got avg=${outProbe.fps} r=${outProbe.rFps}`);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

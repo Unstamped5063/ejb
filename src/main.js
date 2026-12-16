@@ -82,6 +82,11 @@ function init() {
       isOverlayOpaqueForScene(sceneId) {
         return Boolean(mediaOverlay && mediaOverlay.isOpaqueOnScene(sceneId));
       },
+      onContextLostPermanent() {
+        if (!currentManifest || activeMode !== '3d') return;
+        activeMode = '2d';
+        mountUnlockedExperience(currentManifest, { instant: true });
+      },
       onFrameState(state) {
         currentSceneIndex = state.activeIndex;
         if (hud) hud.update(state);

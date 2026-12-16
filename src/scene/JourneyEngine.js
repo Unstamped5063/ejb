@@ -32,11 +32,18 @@ export function canCreateWebGL() {
 }
 
 export class JourneyEngine {
-  constructor({ canvasContainer, scrollSpacer, onFrameState, isOverlayOpaqueForScene }) {
+  constructor({
+    canvasContainer,
+    scrollSpacer,
+    onFrameState,
+    isOverlayOpaqueForScene,
+    onContextLostPermanent,
+  }) {
     this.canvasContainer = canvasContainer;
     this.scrollSpacer = scrollSpacer;
     this.onFrameState = onFrameState;
     this.isOverlayOpaqueForScene = isOverlayOpaqueForScene || (() => false);
+    this.onContextLostPermanent = onContextLostPermanent || null;
 
     this.isMobile = window.matchMedia('(max-width: 768px), (pointer: coarse)').matches;
     this.pixelRatio = Math.min(window.devicePixelRatio || 1, 2.0);
@@ -59,6 +66,11 @@ export class JourneyEngine {
     this.prevSceneFloat = 0;
     this.scrollVelocity = 0;
     this.lastLoadedCenter = -999;
+
+    this.prefetchRunning = false;
+    this.prefetchGen = 0;
+    this.contextLost = false;
+    this.contextLostTimer = null;
 
     this.pointer = { x: 0, y: 0, smoothX: 0, smoothY: 0 };
     this.atmosphere = createAtmosphereState();
@@ -152,12 +164,14 @@ export class JourneyEngine {
         this.scrollToScene(clampedIndex, { instant: true });
       }
       this._ensureWindowLoaded(clampedIndex);
+      this._startBackgroundPrefetch();
       return;
     }
     this.unlockAnimating = true;
     this.unlockStartTime = performance.now();
     this.unlockProgress = 0;
     this._ensureWindowLoaded(0);
+    this._startBackgroundPrefetch();
   }
 
   scrollToScene(index, { instant = false } = {}) {
@@ -222,7 +236,9 @@ export class JourneyEngine {
     const portal = this.portals[index];
     if (!portal) return;
     const maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
-    await portal.ensureLoaded(this.camera, FOCUS_DIST, maxAnisotropy, this.viewportH);
+    await portal.ensureLoaded(this.camera, FOCUS_DIST, maxAnisotropy, this.viewportH, {
+      isMobile: this.isMobile,
+    });
   }
 
   fitPortal(portal) {
@@ -235,35 +251,114 @@ export class JourneyEngine {
     this.lastLoadedCenter = centerIndex;
 
     const maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
-    // Preload lightweight photos & video WebP posters ahead of scroll
-    const loadOffsets = [0, 1, 2, -1, 3, -2];
-    for (const offset of loadOffsets) {
-      const idx = centerIndex + offset;
-      if (idx >= 0 && idx < this.portals.length) {
-        this.portals[idx].ensureLoaded(this.camera, FOCUS_DIST, maxAnisotropy, this.viewportH);
+    // Tight GPU texture residency on mobile (max 5 textures ~= 35-45 MB VRAM) so iOS/Android
+    // never exhaust WebGL memory, while decrypted Blob URLs stay warm in MediaVault RAM.
+    const loadOffsets = this.isMobile ? [0, 1, -1, 2, -2] : [0, 1, 2, -1, 3, -2];
+    const maxGpuDist = this.isMobile ? 2 : 4;
+
+    // Evict far GPU textures FIRST before uploading new ones so peak VRAM stays low
+    for (let i = 0; i < this.portals.length; i++) {
+      const dist = Math.abs(i - centerIndex);
+      if (dist > maxGpuDist && this.portals[i].loadState !== 'idle') {
+        this.portals[i].releaseGpuTexture();
       }
     }
 
-    // Preload heavier full video .enc blobs strictly within 1 scene ahead
-    const videoOffsets = [0, 1];
+    for (const offset of loadOffsets) {
+      const idx = centerIndex + offset;
+      if (idx >= 0 && idx < this.portals.length) {
+        this.portals[idx].ensureLoaded(this.camera, FOCUS_DIST, maxAnisotropy, this.viewportH, {
+          isMobile: this.isMobile,
+        });
+      }
+    }
+
+    // Prioritize full video decryption when within 2 scenes of a video
+    const videoOffsets = [0, 1, 2];
     for (const offset of videoOffsets) {
       const idx = centerIndex + offset;
       if (idx >= 0 && idx < this.portals.length && this.portals[idx].sceneData.mediaType === 'video') {
         this.portals[idx].ensureVideoLoaded().catch(() => {});
       }
     }
+  }
 
-    // Release far-away video Blob URLs quickly (> 2 scenes away) and GPU textures (> 5 scenes away)
-    // to keep mobile Safari memory & cellular usage lean
-    for (let i = 0; i < this.portals.length; i++) {
-      const dist = Math.abs(i - centerIndex);
-      if (dist > 2 && this.portals[i].resolvedVideoUrl) {
-        this.portals[i].releaseVideo();
+  /**
+   * Quietly decrypts all remaining photos, posters, and videos one-at-a-time in the
+   * background into compact in-memory Blob URLs (total card ~10-13 MB RAM, 0 extra GPU VRAM)
+   * so users never hit a "Decrypting video..." wait as they read through the card.
+   */
+  _startBackgroundPrefetch() {
+    if (this.prefetchRunning || this.disposed || !this.portals.length) return;
+    this.prefetchRunning = true;
+    const gen = ++this.prefetchGen;
+
+    const pauseBetween = () => new Promise((resolve) => setTimeout(resolve, 90));
+
+    const runQueue = async () => {
+      try {
+        while (!this.disposed && gen === this.prefetchGen) {
+          const active = Math.max(0, Math.min(this.portals.length - 1, Math.round(this.smoothSceneFloat)));
+
+          // Build forward-first reading order starting from current scene
+          const order = [];
+          for (let i = active; i < this.portals.length; i++) order.push(i);
+          for (let i = active - 1; i >= 0; i--) order.push(i);
+
+          // 1. First ensure all lightweight photos & video posters are warm in MediaVault RAM
+          let nextPhotoPortal = null;
+          for (const idx of order) {
+            const p = this.portals[idx];
+            if (!p.resolvedMediaUrl && (p.sceneData.mediaType !== 'video' || p.sceneData.hasPoster)) {
+              nextPhotoPortal = p;
+              break;
+            }
+          }
+          if (nextPhotoPortal) {
+            try {
+              await nextPhotoPortal.prefetchBlobOnly();
+            } catch {
+              // Retry lazily when scrolled into view
+            }
+            await pauseBetween();
+            continue;
+          }
+
+          // 2. Then sequentially pre-decrypt upcoming videos so playback starts instantly on arrival
+          let nextVideoPortal = null;
+          for (const idx of order) {
+            const p = this.portals[idx];
+            if (p.sceneData.mediaType === 'video' && !p.resolvedVideoUrl) {
+              nextVideoPortal = p;
+              break;
+            }
+          }
+          if (nextVideoPortal) {
+            try {
+              await nextVideoPortal.ensureVideoLoaded();
+            } catch {
+              // Retry lazily when scrolled into view
+            }
+            await pauseBetween();
+            continue;
+          }
+
+          // Everything in the card is warm in ephemeral memory!
+          break;
+        }
+      } finally {
+        if (gen === this.prefetchGen) {
+          this.prefetchRunning = false;
+        }
       }
-      if (dist > 5 && this.portals[i].loadState !== 'idle') {
-        this.portals[i].releaseTexture();
+    };
+
+    // Wait briefly after opening so initial unlock swoop stays buttery 60fps
+    setTimeout(() => {
+      if (!this.disposed && gen === this.prefetchGen) {
+        runQueue();
       }
-    }
+    }, 550);
   }
 
   _bindEvents() {
@@ -321,9 +416,36 @@ export class JourneyEngine {
       this.pointer.y = -(e.clientY / Math.max(1, this.viewportH)) * 2 + 1;
     };
 
+    this._onContextLost = (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+      clearTimeout(this.contextLostTimer);
+      // If mobile OS revokes WebGL permanently, gracefully switch to 2D Calm at current scene
+      this.contextLostTimer = setTimeout(() => {
+        if (this.contextLost && !this.disposed && this.onContextLostPermanent) {
+          this.onContextLostPermanent();
+        }
+      }, 1500);
+    };
+
+    this._onContextRestored = () => {
+      this.contextLost = false;
+      clearTimeout(this.contextLostTimer);
+      for (const portal of this.portals) {
+        portal.releaseGpuTexture();
+      }
+      this.lastLoadedCenter = -999;
+      if (this.unlocked && this.portals.length) {
+        const active = Math.max(0, Math.min(this.portals.length - 1, Math.round(this.smoothSceneFloat)));
+        this._ensureWindowLoaded(active);
+      }
+    };
+
     window.addEventListener('resize', this._onResize, { passive: true });
     window.addEventListener('orientationchange', this._onOrientationChange, { passive: true });
     window.addEventListener('pointermove', this._onPointerMove, { passive: true });
+    this.renderer.domElement.addEventListener('webglcontextlost', this._onContextLost, false);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this._onContextRestored, false);
   }
 
   _startLoop() {
@@ -463,6 +585,8 @@ export class JourneyEngine {
         }
       }
 
+      if (this.contextLost) return;
+
       this.renderer.render(this.scene, this.camera);
 
       if (activePortal && activeFocus > 0.25) {
@@ -502,10 +626,15 @@ export class JourneyEngine {
 
   dispose() {
     this.disposed = true;
+    this.prefetchGen++;
+    this.prefetchRunning = false;
+    clearTimeout(this.contextLostTimer);
     if (this.rafId) cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this._onResize);
     window.removeEventListener('orientationchange', this._onOrientationChange);
     window.removeEventListener('pointermove', this._onPointerMove);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this._onContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this._onContextRestored);
     if (this.lenis) {
       this.lenis.destroy();
       this.lenis = null;
