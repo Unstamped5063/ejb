@@ -149,9 +149,23 @@ export function createFallbackView({
           }
         }
         if (item.decryptingPill) {
+          const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
+          if (lbl) lbl.textContent = 'Loading video…';
           item.decryptingPill.classList.add('is-visible');
         }
-        const videoUrl = await item.scene.loadMediaUrl();
+        const videoUrl = await item.scene.loadMediaUrl({
+          priority: 'low',
+          onProgress(p) {
+            if (destroyed || gen !== item.gen || !item.decryptingPill) return;
+            const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
+            if (!lbl) return;
+            if (p.phase === 'decrypt') {
+              lbl.textContent = 'Decrypting video…';
+            } else if (p.total > 0 && p.ratio > 0) {
+              lbl.textContent = `Loading video ${Math.min(99, Math.round(p.ratio * 100))}%…`;
+            }
+          },
+        });
         if (destroyed || gen !== item.gen) return;
         item.mediaEl.src = videoUrl;
         item.mediaEl.load();
@@ -343,7 +357,7 @@ export function createFallbackView({
       decryptingPill = document.createElement('div');
       decryptingPill.className = 'video-decrypting-pill';
       decryptingPill.setAttribute('aria-live', 'polite');
-      decryptingPill.innerHTML = '<span class="video-decrypting-dot" aria-hidden="true"></span><span>Decrypting video…</span>';
+      decryptingPill.innerHTML = '<span class="video-decrypting-dot" aria-hidden="true"></span><span class="video-decrypting-label">Loading video…</span>';
       mediaWrap.appendChild(decryptingPill);
 
       tapIndicator = document.createElement('div');
@@ -413,15 +427,18 @@ export function createFallbackView({
   const startIndex = Math.max(0, Math.min(Math.max(0, entries.length - 1), initialSceneIndex));
   if (entries.length > 0) {
     syncProgressiveWindow(startIndex);
-    // Quietly pre-decrypt upcoming photos and videos into MediaVault RAM so 2D Calm never waits
+    // Quietly pre-decrypt upcoming photos and videos into MediaVault RAM when high-priority photos are idle
     setTimeout(async () => {
       for (let i = startIndex; i < entries.length && !destroyed; i++) {
         const sc = entries[i].scene;
         try {
+          if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
+          if (destroyed) break;
           if (sc.mediaType === 'video' && sc.hasPoster && sc.loadPosterUrl) {
-            await sc.loadPosterUrl();
+            await sc.loadPosterUrl({ priority: 'low' });
           }
-          if (!destroyed) await sc.loadMediaUrl();
+          if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
+          if (!destroyed) await sc.loadMediaUrl({ priority: 'low' });
         } catch {
           // Retry lazily when scrolled into view
         }

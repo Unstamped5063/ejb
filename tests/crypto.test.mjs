@@ -332,3 +332,70 @@ test('MediaVault caches story.enc on wrong-passphrase retry and clears cache on 
   assert.equal(vault.isUnlocked, true);
   vault.dispose();
 });
+
+test('MediaVault reports streaming progress, gates low-priority idle waiters, and aborts only in-flight downloads', async () => {
+  const session = await createEncryptionSession(PASSPHRASE);
+  const doneId = generateOpaqueAssetId();
+  const slowId = generateOpaqueAssetId();
+  const storyEnc = await encryptManifest({ version: 1, scenes: [] }, session);
+  const doneEnc = await encryptAsset(new Uint8Array([1, 2, 3, 4]), session, doneId);
+  const slowEnc = await encryptAsset(new Uint8Array([5, 6, 7, 8, 9, 10]), session, slowId);
+
+  const mockFetch = async (url, init) => {
+    if (url.endsWith('story.enc')) {
+      return { ok: true, status: 200, async arrayBuffer() { return storyEnc.slice().buffer; } };
+    }
+    if (url.includes(doneId)) {
+      const chunks = [doneEnc.subarray(0, 30), doneEnc.subarray(30)];
+      let idx = 0;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'content-length' ? String(doneEnc.byteLength) : null) },
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (idx >= chunks.length) return { done: true, value: undefined };
+                return { done: false, value: chunks[idx++] };
+              },
+            };
+          },
+        },
+      };
+    }
+    return new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+    });
+  };
+
+  const urlApi = createTrackedUrlApi();
+  const vault = new MediaVault({
+    basePath: '/encrypted',
+    fetchImpl: mockFetch,
+    urlApi,
+    registerUnloadHooks: false,
+  });
+
+  await vault.unlock(PASSPHRASE);
+
+  const progressEvents = [];
+  const doneUrl = await vault.getAssetBlobUrl(doneId, 'video/mp4', {
+    priority: 'high',
+    onProgress: (p) => progressEvents.push(p.phase),
+  });
+  assert.ok(progressEvents.includes('fetch'));
+  assert.ok(progressEvents.includes('decrypt'));
+  assert.equal(vault.hasActiveHighPriorityLoads, false);
+
+  // abortInFlightAsset on an already-completed asset must NOT revoke its Blob URL
+  vault.abortInFlightAsset(doneId);
+  assert.equal(urlApi.live.has(doneUrl), true);
+
+  // abortInFlightAsset on an in-flight download aborts it cleanly
+  const slowPromise = vault.getAssetBlobUrl(slowId, 'video/mp4', { priority: 'low' });
+  vault.abortInFlightAsset(slowId);
+  await assert.rejects(() => slowPromise, (err) => err instanceof DecryptionError && err.code === 'ABORTED');
+  assert.equal(urlApi.live.has(doneUrl), true);
+  vault.dispose();
+});

@@ -9,8 +9,8 @@ import sharp from 'sharp';
 
 const execFileAsync = promisify(execFile);
 
-const DEFAULT_MAX_DIMENSION = 1280;
-const DEFAULT_TARGET_MAX_BYTES = 8 * 1024 * 1024; // 8 MB ceiling for snappy mobile decryption
+const DEFAULT_MAX_DIMENSION = 960;
+const DEFAULT_TARGET_MAX_BYTES = 2.5 * 1024 * 1024; // 2.5 MB ceiling for instant mobile playback
 const DEFAULT_POSTER_MAX_DIM = 960;
 
 const HDR_TRANSFERS = new Set(['arib-std-b67', 'smpte2084', 'smpte428']);
@@ -127,7 +127,7 @@ function buildVideoFilter(probe, maxDimension) {
   return `${scaleFilter},format=yuv420p`;
 }
 
-async function transcodeOnce(inputPath, outputPath, probe, { crf, maxDimension, keepAudio }) {
+async function transcodeOnce(inputPath, outputPath, probe, { crf, preset = 'slow', maxDimension, keepAudio }) {
   const { ffmpegPath } = getBinaries();
   const vf = buildVideoFilter(probe, maxDimension);
 
@@ -163,7 +163,7 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, maxDimension, 
     '-fps_mode', 'cfr',
     '-r', String(targetFps),
     '-c:v', 'libx264',
-    '-preset', 'medium',
+    '-preset', preset,
     '-crf', String(crf),
     '-profile:v', 'high',
     '-level:v', '4.0',
@@ -176,7 +176,7 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, maxDimension, 
   );
 
   if (keepAudio && probe.hasAudio) {
-    args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000');
+    args.push('-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '48000');
   }
 
   args.push(outputPath);
@@ -271,9 +271,9 @@ export async function optimizeVideoFile(filePath, {
   try {
     const outPath = path.join(tempDir, 'out.mp4');
     const attempts = [
-      { crf: 25, maxDimension },
-      { crf: 28, maxDimension },
-      { crf: 31, maxDimension: Math.min(maxDimension, 960) },
+      { crf: 28, preset: 'slow', maxDimension },
+      { crf: 30, preset: 'slow', maxDimension },
+      { crf: 32, preset: 'medium', maxDimension: Math.min(maxDimension, 854) },
     ];
 
     let chosenAttempt = attempts[0];
@@ -283,6 +283,7 @@ export async function optimizeVideoFile(filePath, {
       chosenAttempt = attempt;
       await transcodeOnce(filePath, outPath, inputProbe, {
         crf: attempt.crf,
+        preset: attempt.preset,
         maxDimension: attempt.maxDimension,
         keepAudio,
       });

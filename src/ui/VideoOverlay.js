@@ -22,7 +22,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       <img class="projected-fallback-img" alt="" decoding="async" />
       <div class="video-decrypting-pill" aria-live="polite">
         <span class="video-decrypting-dot" aria-hidden="true"></span>
-        <span>Decrypting video…</span>
+        <span class="video-decrypting-label">Loading video…</span>
       </div>
       <div class="video-codec-notice" aria-live="polite">
         <p class="video-codec-title">Unable to play video</p>
@@ -47,6 +47,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   const video = layer.querySelector('.projected-video');
   const fallbackImg = layer.querySelector('.projected-fallback-img');
   const decryptingPill = layer.querySelector('.video-decrypting-pill');
+  const decryptingLabel = layer.querySelector('.video-decrypting-label');
   const codecNotice = layer.querySelector('.video-codec-notice');
   const tapIndicator = layer.querySelector('.video-tap-indicator');
   const controlsBar = layer.querySelector('.video-controls-bar');
@@ -297,6 +298,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     if (!alreadyDecrypted) {
       controlsBar.style.display = 'none';
       frame.classList.add('is-loading-blob');
+      decryptingLabel.textContent = 'Loading video…';
       decryptingPill.classList.add('is-visible');
     } else {
       frame.classList.remove('is-loading-blob');
@@ -306,7 +308,19 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
     let url = null;
     try {
-      url = portal.resolvedVideoUrl || (await portal.ensureVideoLoaded());
+      url = portal.resolvedVideoUrl || (await portal.ensureVideoLoaded({
+        priority: 'low',
+        onProgress(p) {
+          if (gen !== bindGen || currentSceneId !== scene.id) return;
+          if (p.phase === 'decrypt') {
+            decryptingLabel.textContent = 'Decrypting video…';
+          } else if (p.total > 0 && p.ratio > 0) {
+            decryptingLabel.textContent = `Loading video ${Math.min(99, Math.round(p.ratio * 100))}%…`;
+          } else {
+            decryptingLabel.textContent = 'Loading video…';
+          }
+        },
+      }));
     } catch (err) {
       diagLog(`BIND-ERR #${scene.id} ${err?.code || err?.message || ''}`);
       if (gen !== bindGen || currentSceneId !== scene.id) return;

@@ -317,29 +317,29 @@ export class MemoryPortal {
     if (this.resolvedMediaUrl) return this.resolvedMediaUrl;
     if (this.sceneData.mediaType === 'video') {
       if (this.sceneData.hasPoster && this.sceneData.loadPosterUrl) {
-        const posterUrl = await this.sceneData.loadPosterUrl();
+        const posterUrl = await this.sceneData.loadPosterUrl({ priority: 'low' });
         if (posterUrl) this.resolvedMediaUrl = posterUrl;
         return posterUrl;
       }
       return null;
     }
-    const url = await this.sceneData.loadMediaUrl();
+    const url = await this.sceneData.loadMediaUrl({ priority: 'low' });
     if (url) this.resolvedMediaUrl = url;
     return url;
   }
 
   /**
-   * Progressively decrypts the full video .enc blob only when approaching the scene.
+   * Progressively downloads & decrypts the full video .enc blob.
+   * Deduplicates against any in-flight MediaVault fetch while still attaching onProgress.
    */
-  async ensureVideoLoaded() {
+  async ensureVideoLoaded({ onProgress, priority = 'low' } = {}) {
     if (this.sceneData.mediaType !== 'video') return null;
     if (this.resolvedVideoUrl) return this.resolvedVideoUrl;
-    if (this.videoLoadPromise) return this.videoLoadPromise;
 
-    const gen = ++this.videoGen;
+    const gen = this.videoLoadPromise ? this.videoGen : ++this.videoGen;
     const promise = (async () => {
       try {
-        const url = await this.sceneData.loadMediaUrl();
+        const url = await this.sceneData.loadMediaUrl({ onProgress, priority });
         if (gen !== this.videoGen) return null;
         this.resolvedVideoUrl = url;
         return url;
@@ -350,8 +350,25 @@ export class MemoryPortal {
       }
     })();
 
-    this.videoLoadPromise = promise;
+    if (!this.videoLoadPromise) {
+      this.videoLoadPromise = promise;
+    }
     return promise;
+  }
+
+  /**
+   * Aborts an unfinished in-flight video download (when user scrolls away) without
+   * evicting an already-decrypted video Blob URL.
+   */
+  abortInFlightVideo() {
+    if (this.sceneData.mediaType !== 'video' || this.resolvedVideoUrl || !this.videoLoadPromise) {
+      return;
+    }
+    this.videoGen++;
+    this.videoLoadPromise = null;
+    if (this.sceneData.abortInFlightVideo) {
+      this.sceneData.abortInFlightVideo();
+    }
   }
 
   releaseVideo() {

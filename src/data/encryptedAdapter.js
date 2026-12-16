@@ -80,13 +80,21 @@ export function createEncryptedDataSource({
             duration: scene.duration || null,
             hasPoster: Boolean(posterAssetId),
 
-            async loadMediaUrl() {
-              return vault.getAssetBlobUrl(mediaAssetId, mediaMimeType);
+            async loadMediaUrl(opts) {
+              return vault.getAssetBlobUrl(mediaAssetId, mediaMimeType, opts);
             },
 
-            async loadPosterUrl() {
+            async loadPosterUrl(opts) {
               if (!posterAssetId) return null;
-              return vault.getAssetBlobUrl(posterAssetId, posterMimeType);
+              return vault.getAssetBlobUrl(posterAssetId, posterMimeType, opts);
+            },
+
+            abortInFlightVideo() {
+              vault.abortInFlightAsset(mediaAssetId);
+            },
+
+            waitForHighPriorityIdle() {
+              return vault.waitForHighPriorityIdle();
             },
 
             releaseVideoUrl() {

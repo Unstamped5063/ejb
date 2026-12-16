@@ -257,14 +257,24 @@ export class JourneyEngine {
     const loadOffsets = this.isMobile ? [0, 1, -1, 2, -2] : [0, 1, 2, -1, 3, -2];
     const maxGpuDist = this.isMobile ? 2 : 4;
 
-    // Evict far GPU textures FIRST before uploading new ones so peak VRAM stays low
+    // 1. Abort unfinished in-flight video downloads the user scrolled past (or far away when
+    //    the newly active scene still needs its photo) so visible photos are never starved.
+    const activeNeedsPhoto = !this.portals[centerIndex]?.texture;
     for (let i = 0; i < this.portals.length; i++) {
       const dist = Math.abs(i - centerIndex);
+      if (this.portals[i].sceneData.mediaType === 'video') {
+        const scrolledPast = centerIndex > i + 1;
+        const farWhileLoadingActive = dist > 1 && activeNeedsPhoto;
+        if (scrolledPast || farWhileLoadingActive) {
+          this.portals[i].abortInFlightVideo();
+        }
+      }
       if (dist > maxGpuDist && this.portals[i].loadState !== 'idle') {
         this.portals[i].releaseGpuTexture();
       }
     }
 
+    // 2. Load lightweight photos & video posters first (high priority)
     for (const offset of loadOffsets) {
       const idx = centerIndex + offset;
       if (idx >= 0 && idx < this.portals.length) {
@@ -274,20 +284,30 @@ export class JourneyEngine {
       }
     }
 
-    // Prioritize full video decryption when within 2 scenes of a video
-    const videoOffsets = [0, 1, 2];
-    for (const offset of videoOffsets) {
-      const idx = centerIndex + offset;
-      if (idx >= 0 && idx < this.portals.length && this.portals[idx].sceneData.mediaType === 'video') {
-        this.portals[idx].ensureVideoLoaded().catch(() => {});
+    // 3. If user is ON a video scene, load it immediately; if 1 scene away, wait until visible photos finish
+    const activePortal = this.portals[centerIndex];
+    if (activePortal && activePortal.sceneData.mediaType === 'video' && !activePortal.resolvedVideoUrl) {
+      activePortal.ensureVideoLoaded({ priority: 'low' }).catch(() => {});
+    } else {
+      const nextPortal = this.portals[centerIndex + 1];
+      if (nextPortal && nextPortal.sceneData.mediaType === 'video' && !nextPortal.resolvedVideoUrl) {
+        const expectedCenter = centerIndex;
+        const waitIdle = nextPortal.sceneData.waitForHighPriorityIdle
+          ? nextPortal.sceneData.waitForHighPriorityIdle()
+          : Promise.resolve();
+        waitIdle.then(() => {
+          if (!this.disposed && Math.abs(this.lastLoadedCenter - (expectedCenter + 1)) <= 1) {
+            nextPortal.ensureVideoLoaded({ priority: 'low' }).catch(() => {});
+          }
+        });
       }
     }
   }
 
   /**
    * Quietly decrypts all remaining photos, posters, and videos in strict forward reading
-   * order into compact in-memory Blob URLs so Video 1 warms right after Scenes 1-6 (zero wait!)
-   * and a failed item never blocks or loops the queue.
+   * order ONLY when no high-priority visible photos are downloading, so videos never starve
+   * photos on slower mobile connections while still warming ahead of scroll.
    */
   _startBackgroundPrefetch() {
     if (this.prefetchRunning || this.disposed || !this.portals.length) return;
@@ -301,6 +321,13 @@ export class JourneyEngine {
     const runQueue = async () => {
       try {
         while (!this.disposed && gen === this.prefetchGen) {
+          // Always yield to high-priority visible/neighbor photos first
+          const waitIdle = this.portals[0]?.sceneData?.waitForHighPriorityIdle;
+          if (waitIdle) {
+            await waitIdle();
+          }
+          if (this.disposed || gen !== this.prefetchGen) break;
+
           const active = Math.max(0, Math.min(this.portals.length - 1, Math.round(this.smoothSceneFloat)));
 
           // Build strict forward-first reading order starting from current scene
@@ -325,9 +352,14 @@ export class JourneyEngine {
             if (p.sceneData.mediaType === 'video' && !p.resolvedVideoUrl && !attemptedVideo.has(idx)) {
               attemptedVideo.add(idx);
               try {
-                await p.ensureVideoLoaded();
+                await p.ensureVideoLoaded({ priority: 'low' });
               } catch (err) {
-                diagLog(`PF-VID-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
+                if (err?.code === 'ABORTED') {
+                  // Allow retry later if user scrolls back to this video
+                  attemptedVideo.delete(idx);
+                } else {
+                  diagLog(`PF-VID-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
+                }
               }
               didWork = true;
               break;

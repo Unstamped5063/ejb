@@ -39,6 +39,10 @@ export class MediaVault {
   #blobUrls = new Map();
   #inFlight = new Map();
   #controllers = new Map();
+  #progressListeners = new Map();
+  #lastProgress = new Map();
+  #activeHighPriorityCount = 0;
+  #highPriorityIdleWaiters = [];
   #basePath;
   #fetch;
   #urlApi;
@@ -123,7 +127,31 @@ export class MediaVault {
     return manifest;
   }
 
-  async #fetchEncryptedBytesWithRetry(url, externalSignal, shortId, mimeType) {
+  get hasActiveHighPriorityLoads() {
+    return this.#activeHighPriorityCount > 0;
+  }
+
+  waitForHighPriorityIdle() {
+    if (this.#activeHighPriorityCount === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.#highPriorityIdleWaiters.push(resolve);
+    });
+  }
+
+  #notifyProgress(assetId, progress) {
+    this.#lastProgress.set(assetId, progress);
+    const set = this.#progressListeners.get(assetId);
+    if (!set) return;
+    for (const cb of set) {
+      try {
+        cb(progress);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  async #fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType) {
     let lastErr = null;
     for (let attempt = 1; attempt <= MAX_FETCH_ATTEMPTS; attempt++) {
       if (externalSignal.aborted) {
@@ -147,6 +175,7 @@ export class MediaVault {
 
       try {
         const tStart = performance.now();
+        this.#notifyProgress(assetId, { phase: 'fetch', loaded: 0, total: 0, ratio: 0 });
         armStallTimer();
         const response = await this.#fetch(url, {
           credentials: 'omit',
@@ -173,6 +202,13 @@ export class MediaVault {
             if (value) {
               chunks.push(value);
               received += value.byteLength;
+              const ratio = contentLen > 0 ? Math.min(1, received / contentLen) : 0;
+              this.#notifyProgress(assetId, {
+                phase: 'fetch',
+                loaded: received,
+                total: contentLen,
+                ratio,
+              });
             }
           }
 
@@ -217,7 +253,7 @@ export class MediaVault {
     throw lastErr || new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
   }
 
-  async getAssetBlobUrl(assetId, mimeType) {
+  async getAssetBlobUrl(assetId, mimeType, { onProgress, priority = 'high' } = {}) {
     assertValidAssetId(assetId);
     assertSafeMimeType(mimeType);
 
@@ -230,21 +266,54 @@ export class MediaVault {
       return existing;
     }
 
+    let listenerSet = null;
+    if (typeof onProgress === 'function') {
+      listenerSet = this.#progressListeners.get(assetId);
+      if (!listenerSet) {
+        listenerSet = new Set();
+        this.#progressListeners.set(assetId, listenerSet);
+      }
+      listenerSet.add(onProgress);
+      const cachedProgress = this.#lastProgress.get(assetId);
+      if (cachedProgress) {
+        try {
+          onProgress(cachedProgress);
+        } catch {
+          // Ignore subscriber errors
+        }
+      }
+    }
+
+    const cleanupListener = () => {
+      if (listenerSet && onProgress) {
+        listenerSet.delete(onProgress);
+        if (listenerSet.size === 0) {
+          this.#progressListeners.delete(assetId);
+        }
+      }
+    };
+
     const pending = this.#inFlight.get(assetId);
     if (pending) {
-      return pending;
+      return pending.finally(cleanupListener);
     }
 
     const masterKey = this.#masterKey;
     const controller = new AbortController();
     this.#controllers.set(assetId, controller);
     const shortId = assetId.slice(0, 8);
+    const isHigh = priority === 'high';
+
+    if (isHigh) {
+      this.#activeHighPriorityCount++;
+    }
 
     const promise = (async () => {
       try {
         const encryptedBytes = await this.#fetchEncryptedBytesWithRetry(
           `${this.#basePath}/${assetId}.enc`,
           controller.signal,
+          assetId,
           shortId,
           mimeType
         );
@@ -252,6 +321,12 @@ export class MediaVault {
           throw new DecryptionError('Media load cancelled.', 'ABORTED');
         }
 
+        this.#notifyProgress(assetId, {
+          phase: 'decrypt',
+          loaded: encryptedBytes.byteLength,
+          total: encryptedBytes.byteLength,
+          ratio: 1,
+        });
         const tDec = performance.now();
         const plainBuffer = await decryptAssetBytes(encryptedBytes, masterKey, assetId);
         diagLog(`DEC ${shortId} (${mimeType.split('/')[0]}) ${Math.round(performance.now() - tDec)}ms`);
@@ -271,26 +346,44 @@ export class MediaVault {
         this.#blobUrls.set(assetId, blobUrl);
         return blobUrl;
       } finally {
+        this.#lastProgress.delete(assetId);
         if (this.#controllers.get(assetId) === controller) {
           this.#controllers.delete(assetId);
         }
         if (this.#inFlight.get(assetId) === promise) {
           this.#inFlight.delete(assetId);
         }
+        if (isHigh) {
+          this.#activeHighPriorityCount = Math.max(0, this.#activeHighPriorityCount - 1);
+          if (this.#activeHighPriorityCount === 0 && this.#highPriorityIdleWaiters.length > 0) {
+            const waiters = this.#highPriorityIdleWaiters.splice(0);
+            for (const w of waiters) w();
+          }
+        }
       }
     })();
 
     this.#inFlight.set(assetId, promise);
-    return promise;
+    return promise.finally(cleanupListener);
   }
 
-  releaseAsset(assetId) {
+  /**
+   * Aborts an in-flight download (e.g. a heavy video the user scrolled past) without
+   * revoking any already-completed Blob URLs.
+   */
+  abortInFlightAsset(assetId) {
     const controller = this.#controllers.get(assetId);
     if (controller) {
       controller.abort();
       this.#controllers.delete(assetId);
     }
     this.#inFlight.delete(assetId);
+    this.#lastProgress.delete(assetId);
+  }
+
+  releaseAsset(assetId) {
+    this.abortInFlightAsset(assetId);
+    this.#progressListeners.delete(assetId);
 
     const blobUrl = this.#blobUrls.get(assetId);
     if (blobUrl) {
@@ -305,6 +398,8 @@ export class MediaVault {
     }
     this.#controllers.clear();
     this.#inFlight.clear();
+    this.#progressListeners.clear();
+    this.#lastProgress.clear();
 
     for (const blobUrl of this.#blobUrls.values()) {
       this.#urlApi.revokeObjectURL(blobUrl);
