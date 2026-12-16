@@ -73,6 +73,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   let isOverlayOpaque = false;
   let mediaHasFrame = false;
   let indicatorTimer = null;
+  let pillDelayTimer = null;
   let bindGen = 0;
 
   let lastTransform = '';
@@ -193,6 +194,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
   const markVideoFrameReady = () => {
     if (video.readyState >= 2 && video.videoWidth > 0) {
+      clearTimeout(pillDelayTimer);
       mediaHasFrame = true;
       frame.classList.remove('is-loading-blob');
       decryptingPill.classList.remove('is-visible');
@@ -205,6 +207,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   video.addEventListener('canplay', markVideoFrameReady);
   video.addEventListener('playing', () => {
     diagLog(`VID #${currentSceneId} playing muted=${video.muted}`);
+    clearTimeout(pillDelayTimer);
     mediaHasFrame = true;
     showPlayPrompt(false);
     frame.classList.remove('is-loading-blob');
@@ -220,6 +223,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
   video.addEventListener('error', () => {
     diagLog(`VID #${currentSceneId} ERR code=${video.error?.code || '?'} ${video.error?.message || ''}`);
+    clearTimeout(pillDelayTimer);
     frame.classList.remove('is-loading-blob');
     decryptingPill.classList.remove('is-visible');
     showPlayPrompt(false);
@@ -254,6 +258,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   }
 
   function clearVideoSource() {
+    clearTimeout(pillDelayTimer);
     cancelActiveStream();
     playPending = false;
     mediaHasFrame = false;
@@ -266,6 +271,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   }
 
   function hide(resetScene = false) {
+    clearTimeout(pillDelayTimer);
     isOverlayVisible = false;
     isOverlayOpaque = false;
     if (currentMode === 'video' && !video.paused) {
@@ -349,6 +355,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
   async function bindVideoScene(scene, portal) {
     const gen = ++bindGen;
+    clearTimeout(pillDelayTimer);
     cancelActiveStream();
     currentSceneId = scene.id;
     currentSceneRef = scene;
@@ -364,9 +371,44 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     applyObjectPosition(video, scene.objectPosition);
     progressTrack.style.display = 'block';
 
-    // Show already-decrypted WebP poster seamlessly on <video>
-    if (portal.resolvedMediaUrl) {
-      video.poster = portal.resolvedMediaUrl;
+    // Show WebP poster seamlessly on <video>
+    const posterSrc = scene.posterUrl || portal.resolvedMediaUrl;
+    if (posterSrc) {
+      video.poster = posterSrc;
+    }
+
+    // Native progressive +faststart MP4 mode: let the browser's C++ media engine handle
+    // HTTP 206 byte-range streaming, hardware buffering, and persistent HTTP caching natively.
+    if (scene.isNativeMedia && scene.mediaUrl) {
+      if (scene.abortInFlightVideo) {
+        scene.abortInFlightVideo();
+      }
+      const warmed = Boolean(scene.isNativeWarmed?.());
+      diagLog(`BIND-NAT #${scene.id} warmed=${warmed}`);
+
+      frame.classList.remove('is-loading-blob');
+      controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
+      const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
+      video.muted = !shouldTryUnmuted;
+      syncSoundUi();
+
+      if (video.dataset.srcUrl !== scene.mediaUrl) {
+        decryptingPill.classList.remove('is-visible');
+        if (!warmed) {
+          pillDelayTimer = setTimeout(() => {
+            if (gen === bindGen && currentSceneId === scene.id && !mediaHasFrame) {
+              decryptingLabel.textContent = 'Loading video…';
+              decryptingPill.classList.add('is-visible');
+            }
+          }, 350);
+        }
+        video.dataset.srcUrl = scene.mediaUrl;
+        video.src = scene.mediaUrl;
+        video.load();
+      } else if (video.readyState >= 2) {
+        markVideoFrameReady();
+      }
+      return;
     }
 
     const useStreaming = Boolean(
@@ -494,8 +536,10 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     const videoNeedsRebind =
       isVideo &&
       (currentSceneId !== activeScene.id ||
-        (!activeStream && activePortal.resolvedVideoUrl && video.dataset.srcUrl !== activePortal.resolvedVideoUrl) ||
-        (!activeStream && !activePortal.resolvedVideoUrl && video.dataset.srcUrl));
+        (activeScene.isNativeMedia
+          ? video.dataset.srcUrl !== activeScene.mediaUrl
+          : (!activeStream && activePortal.resolvedVideoUrl && video.dataset.srcUrl !== activePortal.resolvedVideoUrl) ||
+            (!activeStream && !activePortal.resolvedVideoUrl && video.dataset.srcUrl)));
 
     if (videoNeedsRebind) {
       bindVideoScene(activeScene, activePortal);
@@ -591,6 +635,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       window.removeEventListener('resize', onViewportResize);
       window.removeEventListener('orientationchange', onViewportResize);
       clearTimeout(indicatorTimer);
+      clearTimeout(pillDelayTimer);
       clearVideoSource();
       fallbackImg.removeAttribute('src');
       layer.remove();

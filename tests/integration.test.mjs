@@ -192,17 +192,29 @@ test('Production vite build produces zero plaintext, zero source maps, strict CS
   const distFiles = await walkDir(distDir);
 
   // Critical static assets preserved
-  const relFiles = new Set(distFiles.map((f) => path.relative(distDir, f)));
+  const relFiles = new Set(distFiles.map((f) => path.relative(distDir, f).split(path.sep).join('/')));
   assert.ok(relFiles.has('CNAME'));
+  assert.ok(relFiles.has('robots.txt'));
   assert.ok(relFiles.has('index.html'));
-  assert.ok(relFiles.has(path.join('pi-backup', 'index.html')));
-  assert.ok(relFiles.has(path.join('pi-backup', 'privacy.html')));
+  assert.ok(relFiles.has('pi-backup/index.html'));
+  assert.ok(relFiles.has('pi-backup/privacy.html'));
 
-  // Zero source maps or raw media files in dist/
+  const robotsTxt = await fs.readFile(path.join(distDir, 'robots.txt'), 'utf8');
+  assert.match(robotsTxt, /Allow:\s*\/pi-backup\//i);
+  assert.match(robotsTxt, /Disallow:\s*\/m\//i);
+
+  // Zero source maps or human-named/raw media files in dist/
+  // Only opaque 128-bit random optimized media under m/m-<24hex>.(webp|avif|mp4) is allowed.
+  const allowedOpaqueNativeMedia = /^m\/m-[0-9a-f]{24}\.(webp|avif|mp4)$/;
   for (const rel of relFiles) {
-    if (rel.startsWith(`pi-backup${path.sep}`)) continue;
+    if (rel.startsWith('pi-backup/')) continue;
     assert.equal(rel.endsWith('.map'), false, `Source map leaked in dist/: ${rel}`);
-    assert.equal(/\.(mp4|mov|jpe?g|png|webp|heic)$/i.test(rel), false, `Plaintext media in dist/: ${rel}`);
+    if (/\.(mp4|mov|jpe?g|png|webp|avif|heic)$/i.test(rel)) {
+      assert.ok(
+        allowedOpaqueNativeMedia.test(rel),
+        `Non-opaque or unallowed plaintext media in dist/: ${rel}`
+      );
+    }
   }
 
   // Zero third-party URLs, legacy references, private-assets paths, or web storage persistence in dist/
@@ -239,6 +251,11 @@ test('Production vite build produces zero plaintext, zero source maps, strict CS
     if (!/\.(js|html|css)$/i.test(rel)) continue;
 
     const text = await fs.readFile(fullPath, 'utf8');
+    assert.equal(
+      /\/m\/m-[0-9a-f]{24}\.(webp|avif|mp4)/i.test(text),
+      false,
+      `Opaque media URL leaked into plaintext bundle dist/${rel}`
+    );
     for (const needle of forbiddenStrings) {
       assert.equal(
         text.includes(needle),

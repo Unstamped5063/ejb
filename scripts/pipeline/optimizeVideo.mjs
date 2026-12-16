@@ -10,9 +10,9 @@ import sharp from 'sharp';
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_MAX_DIMENSION = 720;
-const DEFAULT_TARGET_MAX_BYTES = 1.5 * 1024 * 1024; // 1.5 MB ceiling (~500 kbps VBV) for stutter-free cellular streaming
-const DEFAULT_VIDEO_MAXRATE_K = 420;
-const DEFAULT_VIDEO_BUFSIZE_K = 840;
+const DEFAULT_TARGET_MAX_BYTES = 1.6 * 1024 * 1024; // ~1.6 MB ceiling for crisp, instant mobile streaming
+const DEFAULT_VIDEO_MAXRATE_K = 520;
+const DEFAULT_VIDEO_BUFSIZE_K = 1040;
 const DEFAULT_POSTER_MAX_DIM = 960;
 
 const HDR_TRANSFERS = new Set(['arib-std-b67', 'smpte2084', 'smpte428']);
@@ -138,6 +138,7 @@ async function transcodeOnce(
     preset = 'slow',
     maxDimension,
     keepAudio,
+    fragmented = false,
     maxrateK = DEFAULT_VIDEO_MAXRATE_K,
     bufsizeK = DEFAULT_VIDEO_BUFSIZE_K,
   }
@@ -166,11 +167,16 @@ async function transcodeOnce(
     : Math.min(30, Math.max(24, Math.round(probe.avgFps)));
 
   // Strip ALL container/stream metadata, chapters, timed metadata (e.g. Apple/Pixel GPS, mett streams),
-  // and ffmpeg encoder tags. Produce clean 2-second keyframe-aligned VBV-capped fragmented MP4 (fMP4)
-  // using Main@L3.1 (<=1280px) or Main@L4.0 + AAC-LC (mp4a.40.2) for stutter-free MSE/ManagedMediaSource
-  // streaming even over ~80 KB/s cellular links, plus standard whole-Blob MP4 fallback.
-  const gopFrames = targetFps * 2; // 2-second independent fragments (~100-130 KB each)
+  // and ffmpeg encoder tags.
+  // - Native mode (fragmented=false): standard progressive +faststart MP4 (moov atom at byte 0)
+  //   for optimal native browser <video> byte-range streaming, seeking, looping, and HTTP caching.
+  // - Encrypted MSE mode (fragmented=true): 2-second keyframe-aligned fMP4 chunks.
+  const gopFrames = targetFps * 2;
   const h264Level = maxDimension <= 1280 ? '3.1' : '4.0';
+  const movflags = fragmented
+    ? '+frag_keyframe+empty_moov+default_base_moof'
+    : '+faststart';
+
   args.push(
     '-map_metadata', '-1',
     '-map_chapters', '-1',
@@ -195,11 +201,11 @@ async function transcodeOnce(
     '-color_primaries', 'bt709',
     '-color_trc', 'bt709',
     '-max_muxing_queue_size', '1024',
-    '-movflags', '+frag_keyframe+empty_moov+default_base_moof'
+    '-movflags', movflags
   );
 
   if (keepAudio && probe.hasAudio) {
-    args.push('-c:a', 'aac', '-b:a', '64k', '-ac', '2', '-ar', '48000');
+    args.push('-c:a', 'aac', '-b:a', '80k', '-ac', '2', '-ar', '48000');
   }
 
   args.push(outputPath);
@@ -325,6 +331,7 @@ export async function optimizeVideoFile(filePath, {
   targetMaxBytes = DEFAULT_TARGET_MAX_BYTES,
   keepAudio = true,
   generatePoster = true,
+  fragmented = false,
 } = {}) {
   const rawStat = await fs.stat(filePath);
   const rawBytes = rawStat.size;
@@ -334,9 +341,9 @@ export async function optimizeVideoFile(filePath, {
   try {
     const outPath = path.join(tempDir, 'out.mp4');
     const attempts = [
-      { crf: 28, preset: 'slow', maxDimension, maxrateK: DEFAULT_VIDEO_MAXRATE_K, bufsizeK: DEFAULT_VIDEO_BUFSIZE_K },
-      { crf: 30, preset: 'slow', maxDimension, maxrateK: 360, bufsizeK: 720 },
-      { crf: 32, preset: 'medium', maxDimension: Math.min(maxDimension, 640), maxrateK: 300, bufsizeK: 600 },
+      { crf: 27, preset: 'slow', maxDimension, maxrateK: DEFAULT_VIDEO_MAXRATE_K, bufsizeK: DEFAULT_VIDEO_BUFSIZE_K },
+      { crf: 29, preset: 'slow', maxDimension, maxrateK: 420, bufsizeK: 840 },
+      { crf: 31, preset: 'medium', maxDimension: Math.min(maxDimension, 640), maxrateK: 340, bufsizeK: 680 },
     ];
 
     let chosenAttempt = attempts[0];
@@ -351,6 +358,7 @@ export async function optimizeVideoFile(filePath, {
         maxrateK: attempt.maxrateK,
         bufsizeK: attempt.bufsizeK,
         keepAudio,
+        fragmented,
       });
       outStat = await fs.stat(outPath);
       if (outStat.size <= targetMaxBytes) {
@@ -372,7 +380,7 @@ export async function optimizeVideoFile(filePath, {
     verifyStrippedVideoMetadata(outProbe);
 
     const videoBuffer = await fs.readFile(outPath);
-    const streamChunks = splitFmp4StreamChunks(videoBuffer);
+    const streamChunks = fragmented ? splitFmp4StreamChunks(videoBuffer) : null;
     const avcCodec = chosenAttempt.maxDimension <= 1280 ? 'avc1.4d401f' : 'avc1.4d4028';
     const mimeCodec = outProbe.hasAudio
       ? `video/mp4; codecs="${avcCodec}, mp4a.40.2"`

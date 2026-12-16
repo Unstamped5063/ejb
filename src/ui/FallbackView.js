@@ -140,67 +140,78 @@ export function createFallbackView({
 
     try {
       if (item.scene.mediaType === 'video') {
-        if (item.scene.hasPoster && item.scene.loadPosterUrl) {
-          const posterUrl = await item.scene.loadPosterUrl({ priority });
-          if (destroyed || gen !== item.gen) return;
-          if (posterUrl) {
-            item.mediaEl.poster = posterUrl;
-            item.mediaWrap.classList.add('is-ready');
+        if (item.scene.isNativeMedia && item.scene.mediaUrl) {
+          if (item.scene.abortInFlightVideo) {
+            item.scene.abortInFlightVideo();
           }
-        }
-        let streamed = false;
-        if (item.scene.stream && canUseStreamingMse(item.scene.stream.mimeCodec)) {
-          const leadCached = Boolean(
-            item.scene.hasCachedStreamChunk?.(0) &&
-            (item.scene.stream.chunks.length < 2 || item.scene.hasCachedStreamChunk?.(1))
-          );
-          if (!leadCached && item.decryptingPill) {
-            const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
-            if (lbl) lbl.textContent = 'Loading video…';
-            item.decryptingPill.classList.add('is-visible');
+          if (item.scene.posterUrl) {
+            item.mediaEl.poster = item.scene.posterUrl;
           }
-          try {
-            await new Promise((resolve, reject) => {
-              item.streamHandle = attachStreamingVideo(item.mediaEl, item.scene, {
-                onChunk0Ready() {
-                  resolve();
-                },
-                onError(err) {
-                  reject(err);
-                },
-              });
-            });
-            streamed = true;
-          } catch {
-            if (item.streamHandle) {
-              item.streamHandle.cancel();
-              item.streamHandle = null;
+          item.mediaEl.src = item.scene.mediaUrl;
+          item.mediaEl.load();
+        } else {
+          if (item.scene.hasPoster && item.scene.loadPosterUrl) {
+            const posterUrl = await item.scene.loadPosterUrl({ priority });
+            if (destroyed || gen !== item.gen) return;
+            if (posterUrl) {
+              item.mediaEl.poster = posterUrl;
+              item.mediaWrap.classList.add('is-ready');
             }
           }
-          if (destroyed || gen !== item.gen) return;
-        }
-        if (!streamed) {
-          if (item.decryptingPill) {
-            const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
-            if (lbl) lbl.textContent = 'Loading video…';
-            item.decryptingPill.classList.add('is-visible');
-          }
-          const videoUrl = await item.scene.loadMediaUrl({
-            priority: 'stream',
-            onProgress(p) {
-              if (destroyed || gen !== item.gen || !item.decryptingPill) return;
+          let streamed = false;
+          if (item.scene.stream && canUseStreamingMse(item.scene.stream.mimeCodec)) {
+            const leadCached = Boolean(
+              item.scene.hasCachedStreamChunk?.(0) &&
+              (item.scene.stream.chunks.length < 2 || item.scene.hasCachedStreamChunk?.(1))
+            );
+            if (!leadCached && item.decryptingPill) {
               const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
-              if (!lbl) return;
-              if (p.phase === 'decrypt') {
-                lbl.textContent = 'Decrypting video…';
-              } else if (p.total > 0 && p.ratio > 0) {
-                lbl.textContent = `Loading video ${Math.min(99, Math.round(p.ratio * 100))}%…`;
+              if (lbl) lbl.textContent = 'Loading video…';
+              item.decryptingPill.classList.add('is-visible');
+            }
+            try {
+              await new Promise((resolve, reject) => {
+                item.streamHandle = attachStreamingVideo(item.mediaEl, item.scene, {
+                  onChunk0Ready() {
+                    resolve();
+                  },
+                  onError(err) {
+                    reject(err);
+                  },
+                });
+              });
+              streamed = true;
+            } catch {
+              if (item.streamHandle) {
+                item.streamHandle.cancel();
+                item.streamHandle = null;
               }
-            },
-          });
-          if (destroyed || gen !== item.gen) return;
-          item.mediaEl.src = videoUrl;
-          item.mediaEl.load();
+            }
+            if (destroyed || gen !== item.gen) return;
+          }
+          if (!streamed) {
+            if (item.decryptingPill) {
+              const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
+              if (lbl) lbl.textContent = 'Loading video…';
+              item.decryptingPill.classList.add('is-visible');
+            }
+            const videoUrl = await item.scene.loadMediaUrl({
+              priority: 'stream',
+              onProgress(p) {
+                if (destroyed || gen !== item.gen || !item.decryptingPill) return;
+                const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
+                if (!lbl) return;
+                if (p.phase === 'decrypt') {
+                  lbl.textContent = 'Decrypting video…';
+                } else if (p.total > 0 && p.ratio > 0) {
+                  lbl.textContent = `Loading video ${Math.min(99, Math.round(p.ratio * 100))}%…`;
+                }
+              },
+            });
+            if (destroyed || gen !== item.gen) return;
+            item.mediaEl.src = videoUrl;
+            item.mediaEl.load();
+          }
         }
       } else {
         const imgUrl = await item.scene.loadMediaUrl({ priority });
@@ -476,6 +487,21 @@ export function createFallbackView({
         if (destroyed) break;
         const sc = entries[idx].scene;
         try {
+          if (sc.isNativeMedia) {
+            if (sc.mediaType === 'video' && sc.prewarmNativeVideo && !entries[idx].mediaEl.src) {
+              await sc.prewarmNativeVideo();
+            } else if (sc.mediaType !== 'video' && sc.mediaUrl && !entries[idx].mediaEl.src) {
+              await new Promise((resolve) => {
+                const img = new Image();
+                img.decoding = 'async';
+                img.onload = resolve;
+                img.onerror = resolve;
+                img.src = sc.mediaUrl;
+              });
+            }
+            await new Promise((r) => setTimeout(r, 60));
+            continue;
+          }
           if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
           if (destroyed) break;
           if (sc.mediaType === 'video' && sc.hasPoster && sc.loadPosterUrl) {

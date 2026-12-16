@@ -304,6 +304,7 @@ test('End-to-end CLI optimize+encrypt -> browser zero-knowledge decryptor round-
     const result = await runEncryptPipeline({
       inputDir,
       outputDir,
+      mediaMode: 'encrypted',
       passphrase,
       allowUnignored: true,
       logger: silentLogger,
@@ -406,6 +407,113 @@ test('End-to-end CLI optimize+encrypt -> browser zero-knowledge decryptor round-
     dataSource.dispose();
     assert.equal(blobs.size, 0);
     assert.equal(dataSource.vault.activeBlobCount, 0);
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('End-to-end native mode: story text & opaque /m/ URLs stay AES-256-GCM encrypted while media is +faststart & EXIF-free', async () => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ejb-native-e2e-'));
+  const inputDir = path.join(workDir, 'private-input');
+  const mediaDir = path.join(inputDir, 'media');
+  const outputDir = path.join(workDir, 'public', 'encrypted');
+  const mediaOutputDir = path.join(workDir, 'public', 'm');
+
+  const passphrase = 'winter-pine-native-2027';
+  const secretCaption = 'Private native-mode holiday caption!';
+
+  try {
+    await fs.mkdir(mediaDir, { recursive: true });
+    await fs.writeFile(path.join(mediaDir, 'secret-family-photo.jpg'), await createExifLadenPortraitJpeg());
+    await createSyntheticSdrVideo(path.join(mediaDir, 'secret-holiday-clip.mp4'));
+
+    await fs.writeFile(
+      path.join(inputDir, 'story.json'),
+      JSON.stringify({
+        year: 2027,
+        title: 'Private Native Keepsake',
+        eyebrow: 'Family Keepsake',
+        subtitle: 'Winter memories',
+        scenes: [
+          {
+            id: 1,
+            chapterId: 'winter',
+            chapterLabel: 'Chapter I',
+            media: 'media/secret-family-photo.jpg',
+            text: secretCaption,
+          },
+          {
+            id: 2,
+            chapterId: 'finale',
+            chapterLabel: 'Chapter II',
+            media: 'media/secret-holiday-clip.mp4',
+            text: '',
+            hasAudio: true,
+            isFinale: true,
+          },
+        ],
+      }, null, 2),
+      'utf8'
+    );
+
+    const result = await runEncryptPipeline({
+      inputDir,
+      outputDir,
+      mediaOutputDir,
+      mediaMode: 'native',
+      passphrase,
+      allowUnignored: true,
+      logger: { log() {}, warn() {} },
+    });
+
+    assert.equal(result.mediaMode, 'native');
+    assert.equal(result.sceneCount, 2);
+
+    // encrypted/ contains ONLY story.enc, with zero plaintext captions or /m/ paths
+    const encFiles = await fs.readdir(outputDir);
+    assert.deepEqual(encFiles, ['story.enc']);
+    const storyEncBytes = await fs.readFile(path.join(outputDir, 'story.enc'));
+    assert.equal(storyEncBytes.includes(Buffer.from(secretCaption)), false);
+    assert.equal(storyEncBytes.includes(Buffer.from('/m/m-')), false);
+    assert.equal(storyEncBytes.includes(Buffer.from(passphrase)), false);
+
+    // m/ contains ONLY opaque 128-bit random filenames, EXIF-free WebP & +faststart MP4
+    const mFiles = await fs.readdir(mediaOutputDir);
+    assert.equal(mFiles.length, 3); // photo.webp + video.mp4 + poster.webp
+    for (const name of mFiles) {
+      assert.match(name, /^m-[0-9a-f]{24}\.(webp|mp4)$/);
+      assert.equal(name.includes('secret'), false);
+      const data = await fs.readFile(path.join(mediaOutputDir, name));
+      assert.equal(data.includes(Buffer.from('SecretPhoneCorp')), false);
+      assert.equal(data.includes(Buffer.from('SyntheticSecretNote')), false);
+      if (name.endsWith('.mp4')) {
+        const moovOff = findMp4AtomOffset(data, 'moov');
+        const mdatOff = findMp4AtomOffset(data, 'mdat');
+        assert.ok(moovOff > 0 && mdatOff > 0 && moovOff < mdatOff, 'Native MP4 must have +faststart moov before mdat');
+      }
+    }
+
+    // Unlock via browser adapter -> resolves native /m/ paths cleanly
+    const ds = createEncryptedDataSource({
+      basePath: '/encrypted',
+      fetchImpl: async (url) => {
+        if (url === '/encrypted/story.enc') {
+          return { ok: true, status: 200, async arrayBuffer() { return storyEncBytes.slice().buffer; } };
+        }
+        return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+      },
+      registerUnloadHooks: false,
+    });
+
+    await assert.rejects(() => ds.unlock('wrong-passphrase'), DecryptionError);
+    const unlocked = await ds.unlock(passphrase);
+    assert.equal(unlocked.mediaMode, 'native');
+    assert.equal(unlocked.scenes[0].isNativeMedia, true);
+    assert.equal(unlocked.scenes[0].text, secretCaption);
+    assert.match(await unlocked.scenes[0].loadMediaUrl(), /^\/m\/m-[0-9a-f]{24}\.webp$/);
+    assert.match(await unlocked.scenes[1].loadMediaUrl(), /^\/m\/m-[0-9a-f]{24}\.mp4$/);
+    assert.match(await unlocked.scenes[1].loadPosterUrl(), /^\/m\/m-[0-9a-f]{24}\.webp$/);
+    ds.dispose();
   } finally {
     await fs.rm(workDir, { recursive: true, force: true });
   }

@@ -119,23 +119,40 @@ export async function initPrivateAssetsDir(inputDir = 'private-assets') {
 
 /**
  * Runs the full local optimize + encrypt pipeline from private inputDir into outputDir.
+ *
+ * Supports two media modes:
+ *  - 'native' (default): Story text, captions, titles, and opaque media URLs stay 100%
+ *    AES-256-GCM encrypted inside story.enc (PBKDF2-SHA256 >= 600k iterations), while
+ *    EXIF/GPS-stripped WebP photos and progressive +faststart 8-bit SDR H.264 MP4 videos
+ *    are written under opaque 128-bit random filenames into mediaOutputDir (default:
+ *    public/m/) for instant native browser <img> & <video preload="auto"> streaming.
+ *  - 'encrypted': Full zero-knowledge .enc blobs for every photo, poster, and chunked video.
  */
 export async function runEncryptPipeline({
   inputDir = 'private-assets',
   outputDir = 'public/encrypted',
+  mediaOutputDir = null,
+  mediaMode = 'native',
   passphrase,
   iterations = DEFAULT_PBKDF2_ITERATIONS,
   maxImageKb = 185,
   maxImageDim = 1600,
   imageFormat = 'webp',
-  maxVideoMb = 1.5,
+  maxVideoMb = 1.6,
   maxVideoDim = 720,
   generateVideoPosters = true,
   allowUnignored = false,
   logger = console,
 } = {}) {
+  if (mediaMode !== 'native' && mediaMode !== 'encrypted') {
+    throw new Error(`Unsupported mediaMode "${mediaMode}". Expected "native" or "encrypted".`);
+  }
+
   const resolvedInput = path.resolve(inputDir);
   const resolvedOutput = path.resolve(outputDir);
+  const resolvedMediaOutput = mediaOutputDir
+    ? path.resolve(mediaOutputDir)
+    : path.resolve(resolvedOutput, '..', 'm');
 
   if (!allowUnignored) {
     await assertInputDirGitSafe(resolvedInput);
@@ -158,11 +175,12 @@ export async function runEncryptPipeline({
 
   const story = await loadAndValidateStory(resolvedInput);
   logger?.log?.(
-    `Loaded story "${story.title}" (${story.scenes.length} scene${story.scenes.length === 1 ? '' : 's'}) from ${resolvedInput}`
+    `Loaded story "${story.title}" (${story.scenes.length} scene${story.scenes.length === 1 ? '' : 's'}, mediaMode=${mediaMode}) from ${resolvedInput}`
   );
 
   const session = await createEncryptionSession(passphrase, { iterations });
-  const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ejb-enc-stage-'));
+  const stageEncDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ejb-enc-stage-'));
+  const stageMediaDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ejb-media-stage-'));
 
   try {
     const usedIds = new Set();
@@ -177,11 +195,11 @@ export async function runEncryptPipeline({
 
     const encryptedScenes = [];
     const records = [];
+    const imgExt = imageFormat === 'avif' ? 'avif' : 'webp';
 
     for (let i = 0; i < story.scenes.length; i++) {
       const scene = story.scenes[i];
       const assetId = nextAssetId();
-      const outputName = `${assetId}.enc`;
 
       if (scene.mediaType === 'image') {
         logger?.log?.(
@@ -192,34 +210,67 @@ export async function runEncryptPipeline({
           targetMaxBytes: maxImageKb * 1024,
           format: imageFormat,
         });
-        const encrypted = await encryptAsset(opt.buffer, session, assetId);
-        await fs.writeFile(path.join(stageDir, outputName), encrypted);
 
-        records.push({
-          sceneId: scene.id,
-          kind: 'image',
-          outputName,
-          rawBytes: opt.rawBytes,
-          optimizedBytes: opt.optimizedBytes,
-          encryptedBytes: encrypted.byteLength,
-          detail: `${opt.width}x${opt.height} ${opt.mimeType} q${opt.quality}`,
-        });
+        if (mediaMode === 'native') {
+          const outputName = `${assetId}.${imgExt}`;
+          await fs.writeFile(path.join(stageMediaDir, outputName), opt.buffer);
 
-        encryptedScenes.push({
-          id: scene.id,
-          mediaType: 'image',
-          chapterId: scene.chapterId,
-          chapterLabel: scene.chapterLabel,
-          text: scene.text,
-          hasAudio: false,
-          isFinale: scene.isFinale,
-          objectPosition: scene.objectPosition,
-          assetId,
-          mimeType: opt.mimeType,
-          width: opt.width,
-          height: opt.height,
-          aspect: opt.aspect,
-        });
+          records.push({
+            sceneId: scene.id,
+            kind: 'image',
+            outputName: `m/${outputName}`,
+            rawBytes: opt.rawBytes,
+            optimizedBytes: opt.optimizedBytes,
+            encryptedBytes: opt.buffer.byteLength,
+            detail: `${opt.width}x${opt.height} ${opt.mimeType} q${opt.quality} (native)`,
+          });
+
+          encryptedScenes.push({
+            id: scene.id,
+            mediaType: 'image',
+            chapterId: scene.chapterId,
+            chapterLabel: scene.chapterLabel,
+            text: scene.text,
+            hasAudio: false,
+            isFinale: scene.isFinale,
+            objectPosition: scene.objectPosition,
+            mediaUrl: `/m/${outputName}`,
+            mimeType: opt.mimeType,
+            width: opt.width,
+            height: opt.height,
+            aspect: opt.aspect,
+          });
+        } else {
+          const outputName = `${assetId}.enc`;
+          const encrypted = await encryptAsset(opt.buffer, session, assetId);
+          await fs.writeFile(path.join(stageEncDir, outputName), encrypted);
+
+          records.push({
+            sceneId: scene.id,
+            kind: 'image',
+            outputName,
+            rawBytes: opt.rawBytes,
+            optimizedBytes: opt.optimizedBytes,
+            encryptedBytes: encrypted.byteLength,
+            detail: `${opt.width}x${opt.height} ${opt.mimeType} q${opt.quality}`,
+          });
+
+          encryptedScenes.push({
+            id: scene.id,
+            mediaType: 'image',
+            chapterId: scene.chapterId,
+            chapterLabel: scene.chapterLabel,
+            text: scene.text,
+            hasAudio: false,
+            isFinale: scene.isFinale,
+            objectPosition: scene.objectPosition,
+            assetId,
+            mimeType: opt.mimeType,
+            width: opt.width,
+            height: opt.height,
+            aspect: opt.aspect,
+          });
+        }
       } else {
         logger?.log?.(
           `[${i + 1}/${story.scenes.length}] Transcoding video (${scene.mediaRelPath}) to universal 8-bit SDR H.264…`
@@ -229,64 +280,120 @@ export async function runEncryptPipeline({
           targetMaxBytes: maxVideoMb * 1024 * 1024,
           keepAudio: !scene.stripAudio,
           generatePoster: generateVideoPosters,
+          fragmented: mediaMode === 'encrypted',
         });
 
-        const { buffer: encryptedVideo, chunks: encryptedChunkRanges } =
-          await encryptChunkedAsset(opt.streamChunks, session, assetId);
-        await fs.writeFile(path.join(stageDir, outputName), encryptedVideo);
-
-        records.push({
-          sceneId: scene.id,
-          kind: 'video',
-          outputName,
-          rawBytes: opt.rawBytes,
-          optimizedBytes: opt.optimizedBytes,
-          encryptedBytes: encryptedVideo.byteLength,
-          detail: `${opt.width}x${opt.height} h264/yuv420p ${opt.wasHdr ? 'HDR->SDR ' : ''}crf${opt.crf} ${opt.duration}s (${encryptedChunkRanges.length} stream chunks)`,
-        });
-
-        let posterAssetId = null;
-        let posterMimeType = null;
-        if (opt.poster) {
-          posterAssetId = nextAssetId();
-          posterMimeType = opt.poster.mimeType;
-          const posterFile = `${posterAssetId}.enc`;
-          const encryptedPoster = await encryptAsset(opt.poster.buffer, session, posterAssetId);
-          await fs.writeFile(path.join(stageDir, posterFile), encryptedPoster);
+        if (mediaMode === 'native') {
+          const outputName = `${assetId}.mp4`;
+          await fs.writeFile(path.join(stageMediaDir, outputName), opt.buffer);
 
           records.push({
             sceneId: scene.id,
-            kind: 'poster',
-            outputName: posterFile,
-            rawBytes: 0,
-            optimizedBytes: opt.poster.bytes,
-            encryptedBytes: encryptedPoster.byteLength,
-            detail: `${opt.poster.width}x${opt.poster.height} webp poster`,
+            kind: 'video',
+            outputName: `m/${outputName}`,
+            rawBytes: opt.rawBytes,
+            optimizedBytes: opt.optimizedBytes,
+            encryptedBytes: opt.buffer.byteLength,
+            detail: `${opt.width}x${opt.height} h264/yuv420p +faststart ${opt.wasHdr ? 'HDR->SDR ' : ''}crf${opt.crf} ${opt.duration}s (native)`,
+          });
+
+          let posterUrl = null;
+          let posterMimeType = null;
+          if (opt.poster) {
+            const posterAssetId = nextAssetId();
+            posterMimeType = opt.poster.mimeType;
+            const posterFile = `${posterAssetId}.webp`;
+            await fs.writeFile(path.join(stageMediaDir, posterFile), opt.poster.buffer);
+            posterUrl = `/m/${posterFile}`;
+
+            records.push({
+              sceneId: scene.id,
+              kind: 'poster',
+              outputName: `m/${posterFile}`,
+              rawBytes: 0,
+              optimizedBytes: opt.poster.bytes,
+              encryptedBytes: opt.poster.buffer.byteLength,
+              detail: `${opt.poster.width}x${opt.poster.height} webp poster (native)`,
+            });
+          }
+
+          encryptedScenes.push({
+            id: scene.id,
+            mediaType: 'video',
+            chapterId: scene.chapterId,
+            chapterLabel: scene.chapterLabel,
+            text: scene.text,
+            hasAudio: Boolean(scene.hasAudio && opt.hasAudioStream),
+            isFinale: scene.isFinale,
+            objectPosition: scene.objectPosition,
+            mediaUrl: `/m/${outputName}`,
+            mimeType: opt.mimeType,
+            width: opt.width,
+            height: opt.height,
+            aspect: opt.aspect,
+            duration: opt.duration,
+            posterUrl,
+            posterMimeType,
+          });
+        } else {
+          const outputName = `${assetId}.enc`;
+          const { buffer: encryptedVideo, chunks: encryptedChunkRanges } =
+            await encryptChunkedAsset(opt.streamChunks, session, assetId);
+          await fs.writeFile(path.join(stageEncDir, outputName), encryptedVideo);
+
+          records.push({
+            sceneId: scene.id,
+            kind: 'video',
+            outputName,
+            rawBytes: opt.rawBytes,
+            optimizedBytes: opt.optimizedBytes,
+            encryptedBytes: encryptedVideo.byteLength,
+            detail: `${opt.width}x${opt.height} h264/yuv420p ${opt.wasHdr ? 'HDR->SDR ' : ''}crf${opt.crf} ${opt.duration}s (${encryptedChunkRanges.length} stream chunks)`,
+          });
+
+          let posterAssetId = null;
+          let posterMimeType = null;
+          if (opt.poster) {
+            posterAssetId = nextAssetId();
+            posterMimeType = opt.poster.mimeType;
+            const posterFile = `${posterAssetId}.enc`;
+            const encryptedPoster = await encryptAsset(opt.poster.buffer, session, posterAssetId);
+            await fs.writeFile(path.join(stageEncDir, posterFile), encryptedPoster);
+
+            records.push({
+              sceneId: scene.id,
+              kind: 'poster',
+              outputName: posterFile,
+              rawBytes: 0,
+              optimizedBytes: opt.poster.bytes,
+              encryptedBytes: encryptedPoster.byteLength,
+              detail: `${opt.poster.width}x${opt.poster.height} webp poster`,
+            });
+          }
+
+          encryptedScenes.push({
+            id: scene.id,
+            mediaType: 'video',
+            chapterId: scene.chapterId,
+            chapterLabel: scene.chapterLabel,
+            text: scene.text,
+            hasAudio: Boolean(scene.hasAudio && opt.hasAudioStream),
+            isFinale: scene.isFinale,
+            objectPosition: scene.objectPosition,
+            assetId,
+            mimeType: opt.mimeType,
+            stream: {
+              mimeCodec: opt.mimeCodec,
+              chunks: encryptedChunkRanges,
+            },
+            width: opt.width,
+            height: opt.height,
+            aspect: opt.aspect,
+            duration: opt.duration,
+            posterAssetId,
+            posterMimeType,
           });
         }
-
-        encryptedScenes.push({
-          id: scene.id,
-          mediaType: 'video',
-          chapterId: scene.chapterId,
-          chapterLabel: scene.chapterLabel,
-          text: scene.text,
-          hasAudio: Boolean(scene.hasAudio && opt.hasAudioStream),
-          isFinale: scene.isFinale,
-          objectPosition: scene.objectPosition,
-          assetId,
-          mimeType: opt.mimeType,
-          stream: {
-            mimeCodec: opt.mimeCodec,
-            chunks: encryptedChunkRanges,
-          },
-          width: opt.width,
-          height: opt.height,
-          aspect: opt.aspect,
-          duration: opt.duration,
-          posterAssetId,
-          posterMimeType,
-        });
       }
     }
 
@@ -296,11 +403,12 @@ export async function runEncryptPipeline({
       title: story.title,
       eyebrow: story.eyebrow,
       subtitle: story.subtitle,
+      mediaMode,
       scenes: encryptedScenes,
     };
 
     const manifestEncrypted = await encryptManifest(manifestObject, session);
-    await fs.writeFile(path.join(stageDir, 'story.enc'), manifestEncrypted);
+    await fs.writeFile(path.join(stageEncDir, 'story.enc'), manifestEncrypted);
 
     records.unshift({
       sceneId: 'manifest',
@@ -319,29 +427,46 @@ export async function runEncryptPipeline({
 
     // Publish cleanly: replace stale .enc files in outputDir only after full pipeline succeeds
     await fs.mkdir(resolvedOutput, { recursive: true });
-    const existingEntries = await fs.readdir(resolvedOutput);
-    for (const entry of existingEntries) {
+    const existingEncEntries = await fs.readdir(resolvedOutput);
+    for (const entry of existingEncEntries) {
       if (entry.endsWith('.enc')) {
         await fs.rm(path.join(resolvedOutput, entry), { force: true });
       }
     }
 
-    const stagedEntries = await fs.readdir(stageDir);
-    for (const entry of stagedEntries) {
-      await fs.copyFile(path.join(stageDir, entry), path.join(resolvedOutput, entry));
+    const stagedEncEntries = await fs.readdir(stageEncDir);
+    for (const entry of stagedEncEntries) {
+      await fs.copyFile(path.join(stageEncDir, entry), path.join(resolvedOutput, entry));
+    }
+
+    const stagedMediaEntries = await fs.readdir(stageMediaDir);
+    if (mediaMode === 'native') {
+      await fs.mkdir(resolvedMediaOutput, { recursive: true });
+      const existingMediaEntries = await fs.readdir(resolvedMediaOutput);
+      for (const entry of existingMediaEntries) {
+        if (/^m-[0-9a-f]{24}\.(webp|avif|mp4)$/i.test(entry)) {
+          await fs.rm(path.join(resolvedMediaOutput, entry), { force: true });
+        }
+      }
+      for (const entry of stagedMediaEntries) {
+        await fs.copyFile(path.join(stageMediaDir, entry), path.join(resolvedMediaOutput, entry));
+      }
     }
 
     return {
       outputDir: resolvedOutput,
+      mediaOutputDir: mediaMode === 'native' ? resolvedMediaOutput : null,
+      mediaMode,
       manifestFile: path.join(resolvedOutput, 'story.enc'),
       sceneCount: encryptedScenes.length,
-      fileCount: stagedEntries.length,
+      fileCount: stagedEncEntries.length + stagedMediaEntries.length,
       iterations,
       records,
       budget,
     };
   } finally {
-    await fs.rm(stageDir, { recursive: true, force: true });
+    await fs.rm(stageEncDir, { recursive: true, force: true });
+    await fs.rm(stageMediaDir, { recursive: true, force: true });
   }
 }
 
@@ -421,11 +546,13 @@ function parseCliArgs(argv) {
     help: false,
     inputDir: 'private-assets',
     outputDir: 'public/encrypted',
+    mediaOutputDir: null,
+    mediaMode: 'native',
     iterations: DEFAULT_PBKDF2_ITERATIONS,
     maxImageKb: 185,
     maxImageDim: 1600,
     imageFormat: 'webp',
-    maxVideoMb: 1.5,
+    maxVideoMb: 1.6,
     maxVideoDim: 720,
     passphraseFile: null,
     allowUnignored: false,
@@ -447,6 +574,10 @@ function parseCliArgs(argv) {
       opts.inputDir = argv[++i];
     } else if (arg === '--output' || arg === '-o') {
       opts.outputDir = argv[++i];
+    } else if (arg === '--media-output') {
+      opts.mediaOutputDir = argv[++i];
+    } else if (arg === '--media-mode') {
+      opts.mediaMode = argv[++i];
     } else if (arg === '--iterations') {
       opts.iterations = Number(argv[++i]);
     } else if (arg === '--max-image-kb') {
@@ -471,21 +602,23 @@ function parseCliArgs(argv) {
 
 function printHelp() {
   console.log(`
-Zero-Knowledge Christmas Card Optimize & Encrypt CLI
+Encrypted Christmas Card Optimize & Publish CLI
 
 Usage:
   npm run card:init                        Scaffold gitignored private-assets/story.json + media/
-  npm run card:encrypt                     Optimize and encrypt private-assets/ -> public/encrypted/
+  npm run card:encrypt                     Optimize & encrypt story.enc + publish opaque native media
 
 Options:
   --init                                   Create private-assets/ template if absent
   -i, --input <dir>                        Raw private input directory (default: private-assets)
-  -o, --output <dir>                       Encrypted output directory (default: public/encrypted)
+  -o, --output <dir>                       Encrypted manifest output directory (default: public/encrypted)
+  --media-output <dir>                     Opaque native media output directory (default: public/m)
+  --media-mode <native|encrypted>          Media mode: native (fast <video>/<img>) or encrypted (.enc) (default: native)
   --iterations <n>                         PBKDF2-SHA256 iterations (default: 600000, min: 600000)
   --max-image-kb <n>                       Target max optimized photo KB (default: 185)
   --max-image-dim <px>                     Max photo long edge in px (default: 1600)
   --image-format <webp|avif>               Output photo format (default: webp)
-  --max-video-mb <n>                       Target max optimized video MB (default: 1.5)
+  --max-video-mb <n>                       Target max optimized video MB (default: 1.6)
   --max-video-dim <px>                     Max video long edge in px (default: 720)
   --passphrase-file <path>                 Read passphrase from a local file (else CARD_PASSPHRASE or hidden prompt)
   -h, --help                               Show this help
@@ -502,10 +635,10 @@ function printSummary(result) {
   }
   console.log('-----------------------------------------');
   console.log(
-    `Output:  ${result.outputDir} (${result.fileCount} encrypted file${result.fileCount === 1 ? '' : 's'})`
+    `Output:  ${result.outputDir}${result.mediaOutputDir ? ` + ${result.mediaOutputDir}` : ''} (${result.fileCount} file${result.fileCount === 1 ? '' : 's'}, mode=${result.mediaMode})`
   );
   console.log(
-    `Payload: ${formatBytes(result.budget.totalRawBytes)} raw -> ${formatBytes(result.budget.totalEncryptedBytes)} encrypted (${result.budget.savingsPct}% saved)`
+    `Payload: ${formatBytes(result.budget.totalRawBytes)} raw -> ${formatBytes(result.budget.totalEncryptedBytes)} published (${result.budget.savingsPct}% saved)`
   );
   console.log(
     `Budget:  ${result.budget.pctOfGithubSiteLimit}% of GitHub Pages 1 GiB limit (largest file: ${formatBytes(result.budget.largestFile.encryptedBytes)} / 100 MB limit)`
@@ -536,6 +669,8 @@ async function main() {
   const result = await runEncryptPipeline({
     inputDir: args.inputDir,
     outputDir: args.outputDir,
+    mediaOutputDir: args.mediaOutputDir,
+    mediaMode: args.mediaMode,
     passphrase,
     iterations: args.iterations,
     maxImageKb: args.maxImageKb,

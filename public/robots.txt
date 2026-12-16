@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /pi-backup/
+Disallow: /m/
+Disallow: /encrypted/
+Disallow: /

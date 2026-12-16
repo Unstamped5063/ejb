@@ -141,6 +141,7 @@ function preserveStaticSiteAssets() {
 
       const requiredOutputs = [
         path.resolve(distDir, 'CNAME'),
+        path.resolve(distDir, 'robots.txt'),
         path.resolve(distDir, 'pi-backup', 'index.html'),
         path.resolve(distDir, 'pi-backup', 'privacy.html'),
       ];
@@ -150,17 +151,20 @@ function preserveStaticSiteAssets() {
         }
       }
 
-      // Zero-knowledge build hygiene check: never ship source maps, third-party photo URLs,
-      // or raw plaintext media files in dist/.
+      // Build privacy & hygiene check:
+      // - Never ship source maps, third-party photo URLs, or human-named/raw media in dist/.
+      // - Only opaque 128-bit random optimized media under m/m-<24hex>.(webp|avif|mp4) is allowed
+      //   (whose URLs live exclusively inside AES-256-GCM encrypted encrypted/story.enc).
       const builtFiles = walkFiles(distDir);
-      const forbiddenExts = new Set(['.map', '.mp4', '.mov', '.jpg', '.jpeg', '.png', '.webp', '.heic']);
+      const allowedOpaqueNativeMedia = /^m\/m-[0-9a-f]{24}\.(webp|avif|mp4)$/;
+      const forbiddenExts = new Set(['.map', '.mp4', '.mov', '.jpg', '.jpeg', '.png', '.webp', '.avif', '.heic']);
       for (const filePath of builtFiles) {
-        const rel = path.relative(distDir, filePath);
-        if (rel.startsWith('pi-backup' + path.sep)) continue;
+        const rel = path.relative(distDir, filePath).split(path.sep).join('/');
+        if (rel.startsWith('pi-backup/')) continue;
 
         const ext = path.extname(filePath).toLowerCase();
-        if (forbiddenExts.has(ext)) {
-          throw new Error(`Build privacy check failed: forbidden unencrypted artifact in dist/: ${rel}`);
+        if (forbiddenExts.has(ext) && !allowedOpaqueNativeMedia.test(rel)) {
+          throw new Error(`Build privacy check failed: forbidden artifact in dist/: ${rel}`);
         }
 
         if (ext === '.js' || ext === '.html' || ext === '.css') {
@@ -170,6 +174,9 @@ function preserveStaticSiteAssets() {
           }
           if (content.includes('story-data.js') || content.includes('private-assets')) {
             throw new Error(`Build privacy check failed: private/legacy asset reference leaked in dist/${rel}`);
+          }
+          if (/\/m\/m-[0-9a-f]{24}\.(webp|avif|mp4)/i.test(content)) {
+            throw new Error(`Build privacy check failed: opaque media URL leaked in plaintext dist/${rel}`);
           }
         }
       }

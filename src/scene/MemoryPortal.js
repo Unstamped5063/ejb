@@ -310,10 +310,26 @@ export class MemoryPortal {
   }
 
   /**
-   * Quietly downloads & decrypts the photo/poster Blob URL into MediaVault RAM
-   * without uploading a GPU texture yet (so scrolling ahead is instant at 0 VRAM cost).
+   * Quietly warms the photo/poster into RAM or browser HTTP cache without uploading
+   * a GPU texture yet (so scrolling ahead is instant at 0 VRAM cost).
    */
   async prefetchBlobOnly() {
+    if (this.sceneData.isNativeMedia) {
+      const url = this.sceneData.mediaType === 'video'
+        ? this.sceneData.posterUrl
+        : this.sceneData.mediaUrl;
+      if (!url) return null;
+      this.resolvedMediaUrl = url;
+      if (this.loadState === 'loaded') return url;
+      await new Promise((resolve) => {
+        const img = new Image();
+        img.decoding = 'async';
+        img.onload = () => resolve();
+        img.onerror = () => resolve();
+        img.src = url;
+      });
+      return url;
+    }
     if (this.resolvedMediaUrl) return this.resolvedMediaUrl;
     if (this.sceneData.mediaType === 'video') {
       if (this.sceneData.hasPoster && this.sceneData.loadPosterUrl) {

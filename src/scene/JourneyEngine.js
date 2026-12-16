@@ -291,9 +291,14 @@ export class JourneyEngine {
       }
     }
 
-    // 3. If the next scene is a streamable video, warm ONLY its ~200 KB Chunk 0 once visible photos finish
+    // 3. If the next scene is a streamable encrypted video, warm ONLY its Chunk 0 once visible photos finish
     const nextPortal = this.portals[centerIndex + 1];
-    if (nextPortal && nextPortal.sceneData.mediaType === 'video' && !nextPortal.resolvedVideoUrl) {
+    if (
+      nextPortal &&
+      nextPortal.sceneData.mediaType === 'video' &&
+      !nextPortal.sceneData.isNativeMedia &&
+      !nextPortal.resolvedVideoUrl
+    ) {
       const expectedCenter = centerIndex;
       const waitIdle = nextPortal.sceneData.waitForHighPriorityIdle
         ? nextPortal.sceneData.waitForHighPriorityIdle()
@@ -307,11 +312,8 @@ export class JourneyEngine {
   }
 
   /**
-   * Quietly pre-warms assets in three photo-first phases (always yielding to any
-   * high-priority visible photo so scrolling stays snappy):
-   *   1. All photos & video posters in reading order (plus Chunk 0 of each video)
-   *   2. Remaining 2-second chunks (1..N) of upcoming videos one chunk at a time
-   *      so by the time you reach a video, most/all of it is already in RAM (zero stutter!).
+   * Quietly pre-warms upcoming photos and videos in strict reading order
+   * (1 at a time, yielding to visible loads so scrolling stays snappy).
    */
   _startBackgroundPrefetch() {
     if (this.prefetchRunning || this.disposed || !this.portals.length) return;
@@ -324,6 +326,48 @@ export class JourneyEngine {
 
     const runQueue = async () => {
       try {
+        // Native media mode: warm immediate photos (+0..+4), then videos in reading order
+        // into the browser's native HTTP disk cache, then remaining photos.
+        if (this.portals[0]?.sceneData?.isNativeMedia) {
+          const activeStart = Math.max(0, Math.min(this.portals.length - 1, Math.round(this.smoothSceneFloat)));
+          const order = [];
+          for (let i = activeStart; i < this.portals.length; i++) order.push(i);
+          for (let i = activeStart - 1; i >= 0; i--) order.push(i);
+
+          // Step 1: immediate upcoming photos/posters (+0..+4)
+          for (let offset = 0; offset <= 4; offset++) {
+            const idx = activeStart + offset;
+            if (idx >= this.portals.length || this.disposed || gen !== this.prefetchGen) break;
+            attemptedMedia.add(idx);
+            await this.portals[idx].prefetchBlobOnly().catch(() => {});
+            await pauseBetween();
+          }
+
+          // Step 2: reading-order photos + native MP4 video warming (abortable on arrival)
+          for (const idx of order) {
+            if (this.disposed || gen !== this.prefetchGen) break;
+            const p = this.portals[idx];
+            if (!attemptedMedia.has(idx)) {
+              attemptedMedia.add(idx);
+              await p.prefetchBlobOnly().catch(() => {});
+              await pauseBetween();
+            }
+            if (
+              p.sceneData.mediaType === 'video' &&
+              p.sceneData.prewarmNativeVideo &&
+              !p.sceneData.isNativeWarmed?.() &&
+              Math.round(this.smoothSceneFloat) !== idx
+            ) {
+              await p.sceneData.prewarmNativeVideo().catch(() => {});
+              await pauseBetween();
+            }
+          }
+          if (!this.disposed && gen === this.prefetchGen) {
+            diagLog('PF-DONE native photos + videos warmed');
+          }
+          return;
+        }
+
         while (!this.disposed && gen === this.prefetchGen) {
           // Always yield to high-priority visible/neighbor photos or active video playback first
           const waitIdle = this.portals[0]?.sceneData?.waitForHighPriorityIdle;
