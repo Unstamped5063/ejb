@@ -55,24 +55,6 @@ function appendToSourceBuffer(sb, data, isCancelled) {
   });
 }
 
-function getBufferedAheadSeconds(videoEl) {
-  try {
-    const t = videoEl.currentTime || 0;
-    const b = videoEl.buffered;
-    for (let i = 0; i < b.length; i++) {
-      if (t >= b.start(i) - 0.25 && t <= b.end(i) + 0.25) {
-        return Math.max(0, b.end(i) - t);
-      }
-    }
-    if (b.length > 0) {
-      return Math.max(0, b.end(b.length - 1) - t);
-    }
-  } catch {
-    // Ignore buffered read errors during teardown
-  }
-  return 0;
-}
-
 /**
  * Attaches an encrypted chunked fMP4 video scene to a <video> element via MSE.
  * Returns { url, cancel() }.
@@ -91,7 +73,6 @@ export function attachStreamingVideo(
   }
 
   let cancelled = false;
-  let wakeTimer = null;
 
   // Apple ManagedMediaSource requires disableRemotePlayback = true
   if (typeof window !== 'undefined' && MS === window.ManagedMediaSource) {
@@ -101,15 +82,9 @@ export function attachStreamingVideo(
   const ms = new MS();
   const msUrl = URL.createObjectURL(ms);
 
-  const sleep = (msWait) =>
-    new Promise((resolve) => {
-      wakeTimer = setTimeout(resolve, msWait);
-    });
-
   const cancel = () => {
     if (cancelled) return;
     cancelled = true;
-    clearTimeout(wakeTimer);
     if (scene.abortInFlightStream) {
       scene.abortInFlightStream();
     }
@@ -137,34 +112,42 @@ export function attachStreamingVideo(
       }
 
       try {
+        // Pipeline up to 2 chunks ahead with high priority while the user is actively watching
+        // so there is never an RTT gap between 2-second fragments and active playback never stalls.
+        const PIPELINE_DEPTH = 2;
+        const initialReadyIndex = Math.min(totalChunks - 1, scene.hasCachedStreamChunk?.(0) && scene.hasCachedStreamChunk?.(1) ? 0 : 1);
+        const inflight = new Map();
+
+        const kickChunk = (idx) => {
+          if (idx >= totalChunks || inflight.has(idx) || cancelled) return;
+          const p = scene.loadStreamChunk(idx, { priority: 'high' });
+          // Prevent unhandled rejection if cancelled before this pipelined chunk is awaited
+          p.catch(() => {});
+          inflight.set(idx, p);
+        };
+
+        for (let k = 0; k < Math.min(totalChunks, PIPELINE_DEPTH + 1); k++) {
+          kickChunk(k);
+        }
+
+        let firedReady = false;
         for (let i = 0; i < totalChunks; i++) {
           if (cancelled || ms.readyState !== 'open') return;
 
-          // Keep a comfortable ~6s playback buffer ahead without starving visible photos
-          if (i >= 2) {
-            while (!cancelled && ms.readyState === 'open') {
-              const ahead = getBufferedAheadSeconds(videoEl);
-              if (ahead < 6.0) break;
-              await sleep(250);
-            }
-            if (cancelled || ms.readyState !== 'open') return;
-            // If we already have >= 3s buffered, yield politely to any high-priority visible photo
-            if (getBufferedAheadSeconds(videoEl) >= 3.0 && scene.waitForHighPriorityIdle) {
-              await scene.waitForHighPriorityIdle();
-              if (cancelled || ms.readyState !== 'open') return;
-            }
-          }
+          kickChunk(i);
+          kickChunk(i + 1);
+          kickChunk(i + 2);
 
-          const chunkBytes = await scene.loadStreamChunk(i, {
-            priority: i === 0 ? 'high' : 'low',
-          });
+          const chunkBytes = await inflight.get(i);
+          inflight.delete(i);
           if (cancelled || ms.readyState !== 'open' || !chunkBytes) return;
 
           await appendToSourceBuffer(sb, chunkBytes, () => cancelled || ms.readyState !== 'open');
           if (cancelled || ms.readyState !== 'open') return;
 
-          if (i === 0) {
-            diagLog(`MSE #${scene.id} c0 ready (${Math.round(chunkBytes.byteLength / 1024)}KB)`);
+          if (!firedReady && i >= initialReadyIndex) {
+            firedReady = true;
+            diagLog(`MSE #${scene.id} ready (${i + 1} chunks buffered)`);
             if (onChunk0Ready) onChunk0Ready();
           }
         }

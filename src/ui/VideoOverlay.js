@@ -369,8 +369,11 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     );
 
     if (useStreaming) {
-      const leadCached = Boolean(scene.hasCachedStreamChunk?.(0));
-      diagLog(`BIND-MSE #${scene.id} c0Cached=${leadCached}`);
+      const leadCached = Boolean(
+        scene.hasCachedStreamChunk?.(0) &&
+        (scene.stream.chunks.length < 2 || scene.hasCachedStreamChunk?.(1))
+      );
+      diagLog(`BIND-MSE #${scene.id} c01Cached=${leadCached}`);
 
       const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
       video.muted = !shouldTryUnmuted;

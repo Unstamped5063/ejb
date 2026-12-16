@@ -300,23 +300,25 @@ export class JourneyEngine {
   }
 
   /**
-   * Quietly pre-warms remaining photos, posters, and ONLY Chunk 0 (~200 KB) of each video
-   * strictly in reading order whenever no high-priority visible photos are downloading.
-   * Zero video starvation of photos, and 0.0s instant playback on every video!
+   * Quietly pre-warms assets in three photo-first phases (always yielding to any
+   * high-priority visible photo so scrolling stays snappy):
+   *   1. All photos & video posters in reading order (plus Chunk 0 of each video)
+   *   2. Remaining 2-second chunks (1..N) of upcoming videos one chunk at a time
+   *      so by the time you reach a video, most/all of it is already in RAM (zero stutter!).
    */
   _startBackgroundPrefetch() {
     if (this.prefetchRunning || this.disposed || !this.portals.length) return;
     this.prefetchRunning = true;
     const gen = ++this.prefetchGen;
     const attemptedMedia = new Set();
-    const attemptedVideoLead = new Set();
+    const attemptedChunks = new Set();
 
     const pauseBetween = () => new Promise((resolve) => setTimeout(resolve, 60));
 
     const runQueue = async () => {
       try {
         while (!this.disposed && gen === this.prefetchGen) {
-          // Always yield to high-priority visible/neighbor photos first
+          // Always yield to high-priority visible/neighbor photos or active video playback first
           const waitIdle = this.portals[0]?.sceneData?.waitForHighPriorityIdle;
           if (waitIdle) {
             await waitIdle();
@@ -330,8 +332,32 @@ export class JourneyEngine {
           for (let i = active; i < this.portals.length; i++) order.push(i);
           for (let i = active - 1; i >= 0; i--) order.push(i);
 
-          // Walk in strict reading order: photos (~150 KB) + ONLY Chunk 0 (~200 KB) of each video
+          // Phase 1: Immediate upcoming photos & posters (+0..+5) first so scrolling is always instant
           let didWork = false;
+          for (let offset = 0; offset <= 5; offset++) {
+            const idx = active + offset;
+            if (idx >= this.portals.length) break;
+            const p = this.portals[idx];
+            if (!p.resolvedMediaUrl && !attemptedMedia.has(idx) && (p.sceneData.mediaType !== 'video' || p.sceneData.hasPoster)) {
+              attemptedMedia.add(idx);
+              try {
+                await p.prefetchBlobOnly();
+              } catch (err) {
+                diagLog(`PF-IMG-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
+              }
+              didWork = true;
+              break;
+            }
+          }
+          if (didWork) {
+            await pauseBetween();
+            continue;
+          }
+
+          // Phase 2: Strict forward reading order — warms upcoming photos AND all 2-second
+          // chunks (0..N) of the next upcoming video one ~200 KB chunk at a time, yielding
+          // between chunks to any high-priority visible photo so scrolling stays snappy
+          // AND videos arrive fully buffered in RAM with zero stutter!
           for (const idx of order) {
             const p = this.portals[idx];
             if (!p.resolvedMediaUrl && !attemptedMedia.has(idx) && (p.sceneData.mediaType !== 'video' || p.sceneData.hasPoster)) {
@@ -344,27 +370,43 @@ export class JourneyEngine {
               didWork = true;
               break;
             }
-            const leadReady = p.sceneData.stream
-              ? p.sceneData.hasCachedStreamChunk?.(0)
-              : Boolean(p.resolvedVideoUrl);
-            if (p.sceneData.mediaType === 'video' && !leadReady && !attemptedVideoLead.has(idx)) {
-              attemptedVideoLead.add(idx);
-              try {
-                await p.ensureVideoLeadChunkLoaded();
-              } catch (err) {
-                if (err?.code === 'ABORTED') {
-                  attemptedVideoLead.delete(idx);
-                } else {
-                  diagLog(`PF-VID-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
+            if (p.sceneData.mediaType === 'video') {
+              if (p.sceneData.stream && p.sceneData.loadStreamChunk) {
+                const total = p.sceneData.stream.chunks.length;
+                for (let c = 0; c < total; c++) {
+                  const cKey = `${idx}:${c}`;
+                  if (p.sceneData.hasCachedStreamChunk?.(c) || attemptedChunks.has(cKey)) continue;
+                  attemptedChunks.add(cKey);
+                  try {
+                    await p.sceneData.loadStreamChunk(c, { priority: 'low' });
+                  } catch (err) {
+                    if (err?.code === 'ABORTED') {
+                      attemptedChunks.delete(cKey);
+                    } else {
+                      diagLog(`PF-VID-ERR #${p.sceneData.id}#${c} ${err?.code || err?.message || ''}`);
+                    }
+                  }
+                  didWork = true;
+                  break;
                 }
+                if (didWork) break;
+              } else if (!p.resolvedVideoUrl && !attemptedChunks.has(`${idx}:full`)) {
+                attemptedChunks.add(`${idx}:full`);
+                try {
+                  await p.ensureVideoLoaded({ priority: 'low' });
+                } catch (err) {
+                  if (err?.code === 'ABORTED') {
+                    attemptedChunks.delete(`${idx}:full`);
+                  }
+                }
+                didWork = true;
+                break;
               }
-              didWork = true;
-              break;
             }
           }
 
           if (!didWork) {
-            diagLog('PF-DONE all scenes warmed');
+            diagLog('PF-DONE all photos + video chunks warmed');
             break;
           }
           await pauseBetween();
