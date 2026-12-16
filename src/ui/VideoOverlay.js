@@ -1,3 +1,5 @@
+import { diagLog } from '../utils/diag.js';
+
 /**
  * Projects crisp hardware-accelerated DOM <video playsinline> (and CORS fallback <img>
  * if needed in preview mode) seamlessly onto the active 3D portal's screen coordinates.
@@ -172,6 +174,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   });
 
   video.addEventListener('loadedmetadata', () => {
+    diagLog(`VID #${currentSceneId} meta ${video.videoWidth}x${video.videoHeight} rs=${video.readyState}`);
     if (video.videoWidth > 0 && video.videoHeight > 0) {
       codecNotice.classList.remove('is-visible');
       if (activePortalRef) {
@@ -197,6 +200,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   video.addEventListener('loadeddata', markVideoFrameReady);
   video.addEventListener('canplay', markVideoFrameReady);
   video.addEventListener('playing', () => {
+    diagLog(`VID #${currentSceneId} playing muted=${video.muted}`);
     mediaHasFrame = true;
     showPlayPrompt(false);
     frame.classList.remove('is-loading-blob');
@@ -204,6 +208,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   });
 
   video.addEventListener('error', () => {
+    diagLog(`VID #${currentSceneId} ERR code=${video.error?.code || '?'} ${video.error?.message || ''}`);
     frame.classList.remove('is-loading-blob');
     decryptingPill.classList.remove('is-visible');
     showPlayPrompt(false);
@@ -288,6 +293,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     }
 
     const alreadyDecrypted = Boolean(portal.resolvedVideoUrl);
+    diagLog(`BIND #${scene.id} cached=${alreadyDecrypted}`);
     if (!alreadyDecrypted) {
       controlsBar.style.display = 'none';
       frame.classList.add('is-loading-blob');
@@ -302,6 +308,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     try {
       url = portal.resolvedVideoUrl || (await portal.ensureVideoLoaded());
     } catch (err) {
+      diagLog(`BIND-ERR #${scene.id} ${err?.code || err?.message || ''}`);
       if (gen !== bindGen || currentSceneId !== scene.id) return;
       frame.classList.remove('is-loading-blob');
       decryptingPill.classList.remove('is-visible');
@@ -311,7 +318,13 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       return;
     }
 
-    if (gen !== bindGen || currentSceneId !== scene.id || !url) return;
+    if (gen !== bindGen || currentSceneId !== scene.id || !url) {
+      if (currentSceneId === scene.id && !url) {
+        frame.classList.remove('is-loading-blob');
+        decryptingPill.classList.remove('is-visible');
+      }
+      return;
+    }
 
     // Immediately clear loading pill & reveal <video> (never gate visibility on loadeddata,
     // because mobile browsers defer decoding invisible videos!).

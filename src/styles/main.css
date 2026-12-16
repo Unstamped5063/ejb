@@ -1167,3 +1167,50 @@ body.locked {
     opacity: 0.45;
   }
 }
+
+/* Opt-in ?debug=1 zero-secret diagnostic bar (unused during normal viewing) */
+.diag-panel {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 9999;
+  max-height: 32dvh;
+  display: flex;
+  flex-direction: column;
+  background: rgba(6, 9, 14, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 10px;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  overflow: hidden;
+}
+
+.diag-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  background: rgba(255, 255, 255, 0.08);
+  font-weight: 600;
+}
+
+.diag-copy-btn {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.diag-log {
+  margin: 0;
+  padding: 6px 8px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.35;
+}

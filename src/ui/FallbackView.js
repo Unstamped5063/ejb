@@ -1,3 +1,5 @@
+import { diagLog } from '../utils/diag.js';
+
 /**
  * 2D Calm Keepsake mode for prefers-reduced-motion users, devices without WebGL,
  * or anyone toggling "2D Calm" from the top bar.
@@ -167,7 +169,8 @@ export function createFallbackView({
       if (item.scene.mediaType === 'video' && item.article.classList.contains('is-in-view')) {
         playItemVideo(item);
       }
-    } catch {
+    } catch (err) {
+      diagLog(`2D-ERR #${item.scene.id} ${err?.code || err?.message || ''}`);
       if (gen === item.gen) {
         item.state = 'idle';
         item.mediaWrap.classList.remove('is-loading');

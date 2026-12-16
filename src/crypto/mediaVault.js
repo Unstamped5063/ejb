@@ -9,6 +9,10 @@
 
 import { decryptAssetBytes, decryptManifestBytes } from './decrypt.js';
 import { DecryptionError, assertValidAssetId } from './envelope.js';
+import { diagLog } from '../utils/diag.js';
+
+const FETCH_STALL_TIMEOUT_MS = 14_000;
+const MAX_FETCH_ATTEMPTS = 2;
 
 const ALLOWED_MEDIA_MIMES = new Set([
   'image/webp',
@@ -119,6 +123,100 @@ export class MediaVault {
     return manifest;
   }
 
+  async #fetchEncryptedBytesWithRetry(url, externalSignal, shortId, mimeType) {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= MAX_FETCH_ATTEMPTS; attempt++) {
+      if (externalSignal.aborted) {
+        throw new DecryptionError('Media load cancelled.', 'ABORTED');
+      }
+
+      const attemptController = new AbortController();
+      let timedOut = false;
+      const onExternalAbort = () => attemptController.abort();
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+
+      let stallTimer = null;
+      const armStallTimer = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          timedOut = true;
+          diagLog(`STALL ${shortId} (${mimeType}) try=${attempt}`);
+          attemptController.abort();
+        }, FETCH_STALL_TIMEOUT_MS);
+      };
+
+      try {
+        const tStart = performance.now();
+        armStallTimer();
+        const response = await this.#fetch(url, {
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+          cache: attempt === 1 ? 'default' : 'no-store',
+          signal: attemptController.signal,
+        });
+        if (!response.ok) {
+          diagLog(`HTTP ${response.status} ${shortId} try=${attempt}`);
+          throw new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
+        }
+
+        let bytes;
+        if (response.body && typeof response.body.getReader === 'function') {
+          const contentLen = Number(response.headers?.get?.('content-length') || 0);
+          const reader = response.body.getReader();
+          const chunks = [];
+          let received = 0;
+
+          while (true) {
+            armStallTimer();
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              received += value.byteLength;
+            }
+          }
+
+          if (chunks.length === 1) {
+            bytes = chunks[0];
+          } else {
+            bytes = new Uint8Array(contentLen > received ? contentLen : received);
+            let offset = 0;
+            for (const c of chunks) {
+              bytes.set(c, offset);
+              offset += c.byteLength;
+            }
+            if (offset !== bytes.byteLength) {
+              bytes = bytes.subarray(0, offset);
+            }
+          }
+        } else {
+          armStallTimer();
+          bytes = new Uint8Array(await response.arrayBuffer());
+        }
+
+        diagLog(`GET ${shortId} ${Math.round(bytes.byteLength / 1024)}KB ${Math.round(performance.now() - tStart)}ms`);
+        return bytes;
+      } catch (err) {
+        if (externalSignal.aborted) {
+          throw new DecryptionError('Media load cancelled.', 'ABORTED');
+        }
+        lastErr = timedOut
+          ? new DecryptionError('Media download timed out.', 'FETCH_TIMEOUT')
+          : err instanceof DecryptionError
+            ? err
+            : new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
+        diagLog(`ERR-GET ${shortId} ${lastErr.code} try=${attempt}`);
+        if (attempt < MAX_FETCH_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+      } finally {
+        clearTimeout(stallTimer);
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+    throw lastErr || new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
+  }
+
   async getAssetBlobUrl(assetId, mimeType) {
     assertValidAssetId(assetId);
     assertSafeMimeType(mimeType);
@@ -140,33 +238,24 @@ export class MediaVault {
     const masterKey = this.#masterKey;
     const controller = new AbortController();
     this.#controllers.set(assetId, controller);
+    const shortId = assetId.slice(0, 8);
 
     const promise = (async () => {
       try {
-        let response;
-        try {
-          response = await this.#fetch(`${this.#basePath}/${assetId}.enc`, {
-            credentials: 'omit',
-            referrerPolicy: 'no-referrer',
-            cache: 'default',
-            signal: controller.signal,
-          });
-        } catch (err) {
-          if (controller.signal.aborted) {
-            throw new DecryptionError('Media load cancelled.', 'ABORTED');
-          }
-          throw new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
-        }
-        if (!response.ok) {
-          throw new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
-        }
-
-        const encryptedBytes = await response.arrayBuffer();
+        const encryptedBytes = await this.#fetchEncryptedBytesWithRetry(
+          `${this.#basePath}/${assetId}.enc`,
+          controller.signal,
+          shortId,
+          mimeType
+        );
         if (controller.signal.aborted || this.#disposed || this.#masterKey !== masterKey) {
           throw new DecryptionError('Media load cancelled.', 'ABORTED');
         }
 
+        const tDec = performance.now();
         const plainBuffer = await decryptAssetBytes(encryptedBytes, masterKey, assetId);
+        diagLog(`DEC ${shortId} (${mimeType.split('/')[0]}) ${Math.round(performance.now() - tDec)}ms`);
+
         if (controller.signal.aborted || this.#disposed || this.#masterKey !== masterKey) {
           throw new DecryptionError('Media load cancelled.', 'ABORTED');
         }

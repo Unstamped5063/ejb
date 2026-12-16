@@ -4,6 +4,7 @@ import { createAtmosphereState, sampleAtmosphere } from './palettes.js';
 import { createSkyDome } from './SkyDome.js';
 import { createSnowParticles } from './SnowParticles.js';
 import { MemoryPortal } from './MemoryPortal.js';
+import { diagLog } from '../utils/diag.js';
 
 const SCENE_STEP_Z = 18.0;
 const FOCUS_DIST = 7.4;
@@ -284,67 +285,60 @@ export class JourneyEngine {
   }
 
   /**
-   * Quietly decrypts all remaining photos, posters, and videos one-at-a-time in the
-   * background into compact in-memory Blob URLs (total card ~10-13 MB RAM, 0 extra GPU VRAM)
-   * so users never hit a "Decrypting video..." wait as they read through the card.
+   * Quietly decrypts all remaining photos, posters, and videos in strict forward reading
+   * order into compact in-memory Blob URLs so Video 1 warms right after Scenes 1-6 (zero wait!)
+   * and a failed item never blocks or loops the queue.
    */
   _startBackgroundPrefetch() {
     if (this.prefetchRunning || this.disposed || !this.portals.length) return;
     this.prefetchRunning = true;
     const gen = ++this.prefetchGen;
+    const attemptedMedia = new Set();
+    const attemptedVideo = new Set();
 
-    const pauseBetween = () => new Promise((resolve) => setTimeout(resolve, 90));
+    const pauseBetween = () => new Promise((resolve) => setTimeout(resolve, 60));
 
     const runQueue = async () => {
       try {
         while (!this.disposed && gen === this.prefetchGen) {
           const active = Math.max(0, Math.min(this.portals.length - 1, Math.round(this.smoothSceneFloat)));
 
-          // Build forward-first reading order starting from current scene
+          // Build strict forward-first reading order starting from current scene
           const order = [];
           for (let i = active; i < this.portals.length; i++) order.push(i);
           for (let i = active - 1; i >= 0; i--) order.push(i);
 
-          // 1. First ensure all lightweight photos & video posters are warm in MediaVault RAM
-          let nextPhotoPortal = null;
+          // Prefetch strictly in reading order (photos, posters, AND videos as you approach them!)
+          let didWork = false;
           for (const idx of order) {
             const p = this.portals[idx];
-            if (!p.resolvedMediaUrl && (p.sceneData.mediaType !== 'video' || p.sceneData.hasPoster)) {
-              nextPhotoPortal = p;
+            if (!p.resolvedMediaUrl && !attemptedMedia.has(idx) && (p.sceneData.mediaType !== 'video' || p.sceneData.hasPoster)) {
+              attemptedMedia.add(idx);
+              try {
+                await p.prefetchBlobOnly();
+              } catch (err) {
+                diagLog(`PF-IMG-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
+              }
+              didWork = true;
+              break;
+            }
+            if (p.sceneData.mediaType === 'video' && !p.resolvedVideoUrl && !attemptedVideo.has(idx)) {
+              attemptedVideo.add(idx);
+              try {
+                await p.ensureVideoLoaded();
+              } catch (err) {
+                diagLog(`PF-VID-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
+              }
+              didWork = true;
               break;
             }
           }
-          if (nextPhotoPortal) {
-            try {
-              await nextPhotoPortal.prefetchBlobOnly();
-            } catch {
-              // Retry lazily when scrolled into view
-            }
-            await pauseBetween();
-            continue;
-          }
 
-          // 2. Then sequentially pre-decrypt upcoming videos so playback starts instantly on arrival
-          let nextVideoPortal = null;
-          for (const idx of order) {
-            const p = this.portals[idx];
-            if (p.sceneData.mediaType === 'video' && !p.resolvedVideoUrl) {
-              nextVideoPortal = p;
-              break;
-            }
+          if (!didWork) {
+            diagLog('PF-DONE all scenes warmed');
+            break;
           }
-          if (nextVideoPortal) {
-            try {
-              await nextVideoPortal.ensureVideoLoaded();
-            } catch {
-              // Retry lazily when scrolled into view
-            }
-            await pauseBetween();
-            continue;
-          }
-
-          // Everything in the card is warm in ephemeral memory!
-          break;
+          await pauseBetween();
         }
       } finally {
         if (gen === this.prefetchGen) {
@@ -353,12 +347,12 @@ export class JourneyEngine {
       }
     };
 
-    // Wait briefly after opening so initial unlock swoop stays buttery 60fps
+    // Start promptly after unlock swoop begins so Video 1 is ready well before user reaches it
     setTimeout(() => {
       if (!this.disposed && gen === this.prefetchGen) {
         runQueue();
       }
-    }, 550);
+    }, 300);
   }
 
   _bindEvents() {
@@ -419,10 +413,12 @@ export class JourneyEngine {
     this._onContextLost = (e) => {
       e.preventDefault();
       this.contextLost = true;
+      diagLog('WEBGL context lost');
       clearTimeout(this.contextLostTimer);
       // If mobile OS revokes WebGL permanently, gracefully switch to 2D Calm at current scene
       this.contextLostTimer = setTimeout(() => {
         if (this.contextLost && !this.disposed && this.onContextLostPermanent) {
+          diagLog('WEBGL context lost permanent -> 2D Calm');
           this.onContextLostPermanent();
         }
       }, 1500);
@@ -430,6 +426,7 @@ export class JourneyEngine {
 
     this._onContextRestored = () => {
       this.contextLost = false;
+      diagLog('WEBGL context restored');
       clearTimeout(this.contextLostTimer);
       for (const portal of this.portals) {
         portal.releaseGpuTexture();

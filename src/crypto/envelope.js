@@ -207,11 +207,11 @@ export function parseManifestEnvelope(input) {
     kind: bytes[5],
     kdfId,
     iterations,
-    masterSalt: bytes.slice(16, 48),
-    assetSalt: bytes.slice(48, 80),
-    iv: bytes.slice(80, 92),
-    headerBytes: bytes.slice(0, MANIFEST_HEADER_BYTES),
-    ciphertext: bytes.slice(MANIFEST_HEADER_BYTES),
+    masterSalt: bytes.subarray(16, 48),
+    assetSalt: bytes.subarray(48, 80),
+    iv: bytes.subarray(80, 92),
+    headerBytes: bytes.subarray(0, MANIFEST_HEADER_BYTES),
+    ciphertext: bytes.subarray(MANIFEST_HEADER_BYTES),
   };
 }
 
@@ -222,9 +222,9 @@ export function parseAssetEnvelope(input) {
   return {
     version: bytes[4],
     kind: bytes[5],
-    assetSalt: bytes.slice(8, 40),
-    iv: bytes.slice(40, 52),
-    headerBytes: bytes.slice(0, ASSET_HEADER_BYTES),
-    ciphertext: bytes.slice(ASSET_HEADER_BYTES),
+    assetSalt: bytes.subarray(8, 40),
+    iv: bytes.subarray(40, 52),
+    headerBytes: bytes.subarray(0, ASSET_HEADER_BYTES),
+    ciphertext: bytes.subarray(ASSET_HEADER_BYTES),
   };
 }

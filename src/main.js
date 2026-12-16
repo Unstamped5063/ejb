@@ -5,14 +5,17 @@ import { createUnlockGate } from './ui/UnlockGate.js';
 import { createStoryHud } from './ui/StoryHud.js';
 import { createMediaOverlay } from './ui/VideoOverlay.js';
 import { createFallbackView } from './ui/FallbackView.js';
+import { initDiagnostics, diagLog } from './utils/diag.js';
 
 function init() {
   const app = document.getElementById('app');
   if (!app) return;
 
+  initDiagnostics();
   const dataSource = createEncryptedDataSource({ basePath: '/encrypted' });
   const webglAvailable = canCreateWebGL();
   const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  diagLog(`mode=${webglAvailable && !prefersReducedMotion ? '3d' : '2d'} webgl=${webglAvailable}`);
 
   let activeMode = webglAvailable && !prefersReducedMotion ? '3d' : '2d';
   let currentManifest = null;
