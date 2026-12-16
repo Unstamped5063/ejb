@@ -416,11 +416,11 @@ function parseCliArgs(argv) {
     inputDir: 'private-assets',
     outputDir: 'public/encrypted',
     iterations: DEFAULT_PBKDF2_ITERATIONS,
-    maxImageKb: 300,
-    maxImageDim: 1920,
+    maxImageKb: 185,
+    maxImageDim: 1600,
     imageFormat: 'webp',
-    maxVideoMb: 8,
-    maxVideoDim: 1280,
+    maxVideoMb: 2.5,
+    maxVideoDim: 960,
     passphraseFile: null,
     allowUnignored: false,
   };
@@ -476,8 +476,8 @@ Options:
   -i, --input <dir>                        Raw private input directory (default: private-assets)
   -o, --output <dir>                       Encrypted output directory (default: public/encrypted)
   --iterations <n>                         PBKDF2-SHA256 iterations (default: 600000, min: 600000)
-  --max-image-kb <n>                       Target max optimized photo KB (default: 300)
-  --max-image-dim <px>                     Max photo long edge in px (default: 1920)
+  --max-image-kb <n>                       Target max optimized photo KB (default: 185)
+  --max-image-dim <px>                     Max photo long edge in px (default: 1600)
   --image-format <webp|avif>               Output photo format (default: webp)
   --max-video-mb <n>                       Target max optimized video MB (default: 8)
   --max-video-dim <px>                     Max video long edge in px (default: 1280)

@@ -399,3 +399,80 @@ test('MediaVault reports streaming progress, gates low-priority idle waiters, an
   assert.equal(urlApi.live.has(doneUrl), true);
   vault.dispose();
 });
+
+test('MediaVault downloads large videos in resumable 256KB HTTP 206 Range chunks and preserves partial chunks on abort', async () => {
+  const session = await createEncryptionSession(PASSPHRASE);
+  const videoId = generateOpaqueAssetId();
+  // Create >600 KB synthetic video payload so it spans 3 x 256 KB Range chunks
+  const plainVideo = new Uint8Array(620 * 1024);
+  for (let i = 0; i < plainVideo.length; i++) plainVideo[i] = (i * 31) & 0xff;
+
+  const storyEnc = await encryptManifest({ version: 1, scenes: [] }, session);
+  const videoEnc = await encryptAsset(plainVideo, session, videoId);
+
+  const requestedRanges = [];
+  let abortAfterChunk0 = true;
+
+  const mockFetch = async (url, init) => {
+    if (url.endsWith('story.enc')) {
+      return { ok: true, status: 200, async arrayBuffer() { return storyEnc.slice().buffer; } };
+    }
+    const rangeHeader = init?.headers?.Range || '';
+    const m = rangeHeader.match(/^bytes=(\d+)-(\d+)$/);
+    assert.ok(m, `Expected Range header, got "${rangeHeader}"`);
+    const start = Number(m[1]);
+    const end = Math.min(videoEnc.byteLength - 1, Number(m[2]));
+    requestedRanges.push(`${start}-${end}`);
+
+    if (abortAfterChunk0 && start > 0) {
+      return new Promise((_res, rej) => {
+        init.signal.addEventListener('abort', () => rej(new Error('aborted')));
+      });
+    }
+
+    const slice = videoEnc.subarray(start, end + 1);
+    return {
+      ok: true,
+      status: 206,
+      headers: {
+        get(k) {
+          const kl = k.toLowerCase();
+          if (kl === 'content-range') return `bytes ${start}-${end}/${videoEnc.byteLength}`;
+          if (kl === 'content-length') return String(slice.byteLength);
+          if (kl === 'etag') return '"v-etag-1"';
+          return null;
+        },
+      },
+      async arrayBuffer() {
+        return slice.slice().buffer;
+      },
+    };
+  };
+
+  const urlApi = createTrackedUrlApi();
+  const vault = new MediaVault({
+    basePath: '/encrypted',
+    fetchImpl: mockFetch,
+    urlApi,
+    registerUnloadHooks: false,
+  });
+
+  await vault.unlock(PASSPHRASE);
+
+  // Start video download -> let chunk 0 finish -> abort mid-download on chunk 1
+  const firstAttempt = vault.getAssetBlobUrl(videoId, 'video/mp4', { priority: 'low' });
+  await new Promise((r) => setTimeout(r, 25));
+  vault.abortInFlightAsset(videoId);
+  await assert.rejects(() => firstAttempt, (err) => err instanceof DecryptionError && err.code === 'ABORTED');
+
+  const countBeforeResume = requestedRanges.length;
+  // Resume: chunk 0 (bytes 0-262143) must NOT be re-fetched!
+  abortAfterChunk0 = false;
+  const blobUrl = await vault.getAssetBlobUrl(videoId, 'video/mp4', { priority: 'low' });
+  const resumedRanges = requestedRanges.slice(countBeforeResume);
+  assert.equal(resumedRanges.some((r) => r.startsWith('0-')), false, `Chunk 0 should have been reused, got ${resumedRanges}`);
+
+  const decrypted = new Uint8Array(await urlApi.live.get(blobUrl).arrayBuffer());
+  assert.deepEqual(decrypted, plainVideo);
+  vault.dispose();
+});

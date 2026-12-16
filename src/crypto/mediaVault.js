@@ -11,8 +11,21 @@ import { decryptAssetBytes, decryptManifestBytes } from './decrypt.js';
 import { DecryptionError, assertValidAssetId } from './envelope.js';
 import { diagLog } from '../utils/diag.js';
 
-const FETCH_STALL_TIMEOUT_MS = 14_000;
+const FETCH_STALL_TIMEOUT_MS = 12_000;
 const MAX_FETCH_ATTEMPTS = 2;
+const VIDEO_RANGE_CHUNK_BYTES = 256 * 1024; // 256 KB chunks avoid HTTP/2 HoL blocking & carrier throttling
+const VIDEO_RANGE_CONCURRENCY = 2;
+
+function parseContentRange(header) {
+  if (typeof header !== 'string') return null;
+  const m = header.match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i);
+  if (!m) return null;
+  return {
+    start: Number(m[1]),
+    end: Number(m[2]),
+    total: Number(m[3]),
+  };
+}
 
 const ALLOWED_MEDIA_MIMES = new Set([
   'image/webp',
@@ -36,9 +49,11 @@ function assertSafeMimeType(mimeType) {
 export class MediaVault {
   #masterKey = null;
   #manifestEnvelopeBytes = null;
+  #manifestPrefetchPromise = null;
   #blobUrls = new Map();
   #inFlight = new Map();
   #controllers = new Map();
+  #partialAssets = new Map();
   #progressListeners = new Map();
   #lastProgress = new Map();
   #activeHighPriorityCount = 0;
@@ -76,9 +91,39 @@ export class MediaVault {
     return this.#blobUrls.size;
   }
 
+  /**
+   * Silently pre-fetches the public encrypted story.enc ciphertext on page load
+   * while the visitor types their passphrase (zero plaintext/privacy impact).
+   */
+  prefetchManifest() {
+    if (this.#disposed || this.#manifestEnvelopeBytes || this.#manifestPrefetchPromise) {
+      return;
+    }
+    const url = `${this.#basePath}/story.enc`;
+    this.#manifestPrefetchPromise = this.#fetch(url, {
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      cache: 'no-cache',
+    })
+      .then((res) => (res && res.ok ? res.arrayBuffer() : null))
+      .then((buf) => {
+        if (buf && !this.#disposed && !this.#manifestEnvelopeBytes) {
+          this.#manifestEnvelopeBytes = buf;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.#manifestPrefetchPromise = null;
+      });
+  }
+
   async unlock(passphrase) {
     if (this.#disposed) {
       throw new DecryptionError('Vault has been disposed.', 'DISPOSED');
+    }
+
+    if (!this.#manifestEnvelopeBytes && this.#manifestPrefetchPromise) {
+      await this.#manifestPrefetchPromise;
     }
 
     let envelopeBytes = this.#manifestEnvelopeBytes;
@@ -151,7 +196,7 @@ export class MediaVault {
     }
   }
 
-  async #fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType) {
+  async #fetchOneRequest(url, externalSignal, { headers, cache, shortId, label }) {
     let lastErr = null;
     for (let attempt = 1; attempt <= MAX_FETCH_ATTEMPTS; attempt++) {
       if (externalSignal.aborted) {
@@ -168,22 +213,24 @@ export class MediaVault {
         clearTimeout(stallTimer);
         stallTimer = setTimeout(() => {
           timedOut = true;
-          diagLog(`STALL ${shortId} (${mimeType}) try=${attempt}`);
+          diagLog(`STALL ${shortId} (${label}) try=${attempt}`);
           attemptController.abort();
         }, FETCH_STALL_TIMEOUT_MS);
       };
 
       try {
-        const tStart = performance.now();
-        this.#notifyProgress(assetId, { phase: 'fetch', loaded: 0, total: 0, ratio: 0 });
         armStallTimer();
-        const response = await this.#fetch(url, {
+        const fetchOpts = {
           credentials: 'omit',
           referrerPolicy: 'no-referrer',
-          cache: attempt === 1 ? 'default' : 'no-store',
+          cache: attempt === 1 ? cache : 'no-store',
           signal: attemptController.signal,
-        });
-        if (!response.ok) {
+        };
+        if (headers) {
+          fetchOpts.headers = headers;
+        }
+        const response = await this.#fetch(url, fetchOpts);
+        if (!response.ok && response.status !== 206) {
           diagLog(`HTTP ${response.status} ${shortId} try=${attempt}`);
           throw new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
         }
@@ -202,13 +249,6 @@ export class MediaVault {
             if (value) {
               chunks.push(value);
               received += value.byteLength;
-              const ratio = contentLen > 0 ? Math.min(1, received / contentLen) : 0;
-              this.#notifyProgress(assetId, {
-                phase: 'fetch',
-                loaded: received,
-                total: contentLen,
-                ratio,
-              });
             }
           }
 
@@ -230,8 +270,7 @@ export class MediaVault {
           bytes = new Uint8Array(await response.arrayBuffer());
         }
 
-        diagLog(`GET ${shortId} ${Math.round(bytes.byteLength / 1024)}KB ${Math.round(performance.now() - tStart)}ms`);
-        return bytes;
+        return { response, bytes };
       } catch (err) {
         if (externalSignal.aborted) {
           throw new DecryptionError('Media load cancelled.', 'ABORTED');
@@ -241,9 +280,9 @@ export class MediaVault {
           : err instanceof DecryptionError
             ? err
             : new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
-        diagLog(`ERR-GET ${shortId} ${lastErr.code} try=${attempt}`);
+        diagLog(`ERR-GET ${shortId} ${lastErr.code} (${label}) try=${attempt}`);
         if (attempt < MAX_FETCH_ATTEMPTS) {
-          await new Promise((r) => setTimeout(r, 350));
+          await new Promise((r) => setTimeout(r, 300));
         }
       } finally {
         clearTimeout(stallTimer);
@@ -251,6 +290,160 @@ export class MediaVault {
       }
     }
     throw lastErr || new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
+  }
+
+  /**
+   * Downloads encrypted video blobs in 256 KB resumable HTTP Range chunks so:
+   *  - Visible photos can immediately cut in between chunks (zero HTTP/2 head-of-line blocking)
+   *  - Mobile carriers / TCP cwnd keep fast 250-350 KB/s small-request speed
+   *  - Aborted or retried downloads preserve already-fetched chunks
+   * Gracefully falls back to full 200 OK response when server does not serve 206 Partial Content.
+   */
+  async #fetchVideoChunked(url, externalSignal, assetId, shortId, mimeType) {
+    const tStart = performance.now();
+    let partial = this.#partialAssets.get(assetId);
+
+    if (!partial) {
+      this.#notifyProgress(assetId, { phase: 'fetch', loaded: 0, total: 0, ratio: 0 });
+      const { response, bytes } = await this.#fetchOneRequest(url, externalSignal, {
+        headers: { Range: `bytes=0-${VIDEO_RANGE_CHUNK_BYTES - 1}` },
+        cache: 'default',
+        shortId,
+        label: 'c0',
+      });
+
+      const contentRange = response.status === 206
+        ? parseContentRange(response.headers?.get?.('content-range'))
+        : null;
+
+      // Server returned full 200 OK (or entire asset fit inside first 256 KB chunk)
+      if (!contentRange || bytes.byteLength >= contentRange.total) {
+        this.#notifyProgress(assetId, {
+          phase: 'fetch',
+          loaded: bytes.byteLength,
+          total: bytes.byteLength,
+          ratio: 1,
+        });
+        diagLog(`GET ${shortId} ${Math.round(bytes.byteLength / 1024)}KB ${Math.round(performance.now() - tStart)}ms`);
+        return bytes;
+      }
+
+      const buffer = new Uint8Array(contentRange.total);
+      buffer.set(bytes, contentRange.start);
+      const completedStarts = new Set([0]);
+      partial = {
+        totalSize: contentRange.total,
+        etag: response.headers?.get?.('etag') || null,
+        buffer,
+        completedStarts,
+        loadedBytes: bytes.byteLength,
+      };
+      this.#partialAssets.set(assetId, partial);
+      this.#notifyProgress(assetId, {
+        phase: 'fetch',
+        loaded: partial.loadedBytes,
+        total: partial.totalSize,
+        ratio: Math.min(1, partial.loadedBytes / partial.totalSize),
+      });
+    } else {
+      this.#notifyProgress(assetId, {
+        phase: 'fetch',
+        loaded: partial.loadedBytes,
+        total: partial.totalSize,
+        ratio: Math.min(1, partial.loadedBytes / partial.totalSize),
+      });
+    }
+
+    const remainingStarts = [];
+    for (let start = 0; start < partial.totalSize; start += VIDEO_RANGE_CHUNK_BYTES) {
+      if (!partial.completedStarts.has(start)) {
+        remainingStarts.push(start);
+      }
+    }
+
+    let cursor = 0;
+    let etagMismatch = false;
+
+    const worker = async () => {
+      while (cursor < remainingStarts.length && !externalSignal.aborted && !etagMismatch) {
+        // Yield between every 256 KB chunk if any visible/neighbor photo needs bandwidth!
+        if (this.#activeHighPriorityCount > 0) {
+          await this.waitForHighPriorityIdle();
+          if (externalSignal.aborted || etagMismatch) break;
+        }
+        const start = remainingStarts[cursor++];
+        if (start === undefined) break;
+        const end = Math.min(partial.totalSize - 1, start + VIDEO_RANGE_CHUNK_BYTES - 1);
+        const { response, bytes } = await this.#fetchOneRequest(url, externalSignal, {
+          headers: { Range: `bytes=${start}-${end}` },
+          cache: 'default',
+          shortId,
+          label: `c${Math.floor(start / VIDEO_RANGE_CHUNK_BYTES)}`,
+        });
+
+        const nextEtag = response.headers?.get?.('etag') || null;
+        if (partial.etag && nextEtag && partial.etag !== nextEtag) {
+          etagMismatch = true;
+          break;
+        }
+
+        if (response.status === 206) {
+          partial.buffer.set(bytes, start);
+          partial.completedStarts.add(start);
+          partial.loadedBytes += bytes.byteLength;
+          this.#notifyProgress(assetId, {
+            phase: 'fetch',
+            loaded: partial.loadedBytes,
+            total: partial.totalSize,
+            ratio: Math.min(1, partial.loadedBytes / partial.totalSize),
+          });
+        } else {
+          // Server fell back to full 200 OK
+          partial.buffer = bytes;
+          partial.totalSize = bytes.byteLength;
+          partial.loadedBytes = bytes.byteLength;
+          cursor = remainingStarts.length;
+          break;
+        }
+      }
+    };
+
+    const concurrency = Math.min(VIDEO_RANGE_CONCURRENCY, Math.max(1, remainingStarts.length));
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+    if (externalSignal.aborted) {
+      throw new DecryptionError('Media load cancelled.', 'ABORTED');
+    }
+    if (etagMismatch) {
+      this.#partialAssets.delete(assetId);
+      return this.#fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType);
+    }
+
+    const result = partial.buffer;
+    this.#partialAssets.delete(assetId);
+    diagLog(`GET-RNG ${shortId} ${Math.round(result.byteLength / 1024)}KB ${Math.round(performance.now() - tStart)}ms`);
+    return result;
+  }
+
+  async #fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType) {
+    if (mimeType.startsWith('video/')) {
+      return this.#fetchVideoChunked(url, externalSignal, assetId, shortId, mimeType);
+    }
+    const tStart = performance.now();
+    this.#notifyProgress(assetId, { phase: 'fetch', loaded: 0, total: 0, ratio: 0 });
+    const { bytes } = await this.#fetchOneRequest(url, externalSignal, {
+      cache: 'default',
+      shortId,
+      label: mimeType.split('/')[0],
+    });
+    this.#notifyProgress(assetId, {
+      phase: 'fetch',
+      loaded: bytes.byteLength,
+      total: bytes.byteLength,
+      ratio: 1,
+    });
+    diagLog(`GET ${shortId} ${Math.round(bytes.byteLength / 1024)}KB ${Math.round(performance.now() - tStart)}ms`);
+    return bytes;
   }
 
   async getAssetBlobUrl(assetId, mimeType, { onProgress, priority = 'high' } = {}) {
@@ -383,6 +576,7 @@ export class MediaVault {
 
   releaseAsset(assetId) {
     this.abortInFlightAsset(assetId);
+    this.#partialAssets.delete(assetId);
     this.#progressListeners.delete(assetId);
 
     const blobUrl = this.#blobUrls.get(assetId);
@@ -398,6 +592,7 @@ export class MediaVault {
     }
     this.#controllers.clear();
     this.#inFlight.clear();
+    this.#partialAssets.clear();
     this.#progressListeners.clear();
     this.#lastProgress.clear();
 

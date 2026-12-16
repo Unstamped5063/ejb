@@ -335,9 +335,11 @@ export class JourneyEngine {
           for (let i = active; i < this.portals.length; i++) order.push(i);
           for (let i = active - 1; i >= 0; i--) order.push(i);
 
-          // Prefetch strictly in reading order (photos, posters, AND videos as you approach them!)
+          // 1. Ensure immediate upcoming neighborhood photos/posters (+1..+3) are warm first
           let didWork = false;
-          for (const idx of order) {
+          for (let offset = 0; offset <= 3; offset++) {
+            const idx = active + offset;
+            if (idx >= this.portals.length) break;
             const p = this.portals[idx];
             if (!p.resolvedMediaUrl && !attemptedMedia.has(idx) && (p.sceneData.mediaType !== 'video' || p.sceneData.hasPoster)) {
               attemptedMedia.add(idx);
@@ -349,17 +351,45 @@ export class JourneyEngine {
               didWork = true;
               break;
             }
+          }
+          if (didWork) {
+            await pauseBetween();
+            continue;
+          }
+
+          // 2. Warm the next upcoming video early in photo-yielding 256 KB Range chunks
+          //    so it is already decrypted before the user finishes reading ahead!
+          for (const idx of order) {
+            const p = this.portals[idx];
             if (p.sceneData.mediaType === 'video' && !p.resolvedVideoUrl && !attemptedVideo.has(idx)) {
               attemptedVideo.add(idx);
               try {
                 await p.ensureVideoLoaded({ priority: 'low' });
               } catch (err) {
                 if (err?.code === 'ABORTED') {
-                  // Allow retry later if user scrolls back to this video
                   attemptedVideo.delete(idx);
                 } else {
                   diagLog(`PF-VID-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
                 }
+              }
+              didWork = true;
+              break;
+            }
+          }
+          if (didWork) {
+            await pauseBetween();
+            continue;
+          }
+
+          // 3. Warm all remaining photos/posters in reading order
+          for (const idx of order) {
+            const p = this.portals[idx];
+            if (!p.resolvedMediaUrl && !attemptedMedia.has(idx) && (p.sceneData.mediaType !== 'video' || p.sceneData.hasPoster)) {
+              attemptedMedia.add(idx);
+              try {
+                await p.prefetchBlobOnly();
+              } catch (err) {
+                diagLog(`PF-IMG-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
               }
               didWork = true;
               break;

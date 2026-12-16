@@ -13,6 +13,7 @@ function init() {
 
   initDiagnostics();
   const dataSource = createEncryptedDataSource({ basePath: '/encrypted' });
+  dataSource.prefetchManifest();
   const webglAvailable = canCreateWebGL();
   const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   diagLog(`mode=${webglAvailable && !prefersReducedMotion ? '3d' : '2d'} webgl=${webglAvailable}`);

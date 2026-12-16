@@ -32,6 +32,10 @@ export function createEncryptedDataSource({
     isMockup: false,
     vault,
 
+    prefetchManifest() {
+      vault.prefetchManifest();
+    },
+
     getGateMetadata() {
       return {
         eyebrow: gateMetadata.eyebrow || DEFAULT_PUBLIC_GATE_METADATA.eyebrow,
