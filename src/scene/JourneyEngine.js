@@ -254,7 +254,11 @@ export class JourneyEngine {
     const maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     // Tight GPU texture residency on mobile (max 5 textures ~= 35-45 MB VRAM) so iOS/Android
     // never exhaust WebGL memory, while decrypted Blob URLs stay warm in MediaVault RAM.
-    const loadOffsets = this.isMobile ? [0, 1, -1, 2, -2] : [0, 1, 2, -1, 3, -2];
+    const current = this.portals[centerIndex].sceneData;
+    const activeIsVideo = current.mediaType === 'video';
+    const loadOffsets = current.isNativeMedia && activeIsVideo
+      ? [0, 1]
+      : this.isMobile ? [0, 1, -1, 2, -2] : [0, 1, 2, -1, 3, -2];
     const maxGpuDist = this.isMobile ? 2 : 4;
 
     // 1. Abort unfinished in-flight encrypted video downloads the user scrolled past.
@@ -269,15 +273,14 @@ export class JourneyEngine {
           this.portals[i].abortInFlightVideo();
         }
       }
-      if (dist > maxGpuDist && this.portals[i].loadState !== 'idle') {
+      const pendingBehind = current.isNativeMedia && activeIsVideo && i < centerIndex &&
+        this.portals[i].loadState === 'loading';
+      if ((dist > maxGpuDist || pendingBehind) && this.portals[i].loadState !== 'idle') {
         this.portals[i].releaseGpuTexture();
       }
     }
 
-    // 2. Load visible/neighbor photos & video posters with disciplined priority:
-    //    when actively on a video scene, demote off-screen neighbor photos to 'low'
-    //    so active video chunks get 100% exclusive bandwidth.
-    const activeIsVideo = this.portals[centerIndex]?.sceneData?.mediaType === 'video';
+    // 2. Give the active video poster priority over offscreen neighbors.
     for (const offset of loadOffsets) {
       const idx = centerIndex + offset;
       if (idx >= 0 && idx < this.portals.length) {
@@ -326,10 +329,7 @@ export class JourneyEngine {
 
     const runQueue = async () => {
       try {
-        // Native media mode: persistent <video preload="auto"> elements in VideoOverlay
-        // handle sequential Video 1 -> 2 -> 3 buffering via the browser's C++ media engine,
-        // and _ensureWindowLoaded loads nearby photos on demand via native browser HTTP cache.
-        // Do NOT flood the connection with far-off Scenes 10-17 or competing JS fetch() calls!
+        // The native player preloads near the current scroll position.
         if (this.portals[0]?.sceneData?.isNativeMedia) {
           return;
         }
@@ -634,7 +634,10 @@ export class JourneyEngine {
       let activeBounds = null;
 
       if (this.unlocked && this.portals.length) {
-        this._ensureWindowLoaded(activeIndex);
+        // A fling can cross several scenes while the camera catches up. Load
+        // the destination instead of starting requests for each intermediate stop.
+        const target = this.scenes[activeIndex].isNativeMedia ? Math.round(this.rawSceneFloat) : activeIndex;
+        this._ensureWindowLoaded(target);
       }
 
       for (let i = 0; i < this.portals.length; i++) {

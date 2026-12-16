@@ -1,5 +1,6 @@
 import { diagLog } from '../utils/diag.js';
 import { attachStreamingVideo, canUseStreamingMse } from '../crypto/streamVideo.js';
+import { createNativeVideoPreload } from './nativeVideoPreload.js';
 
 /**
  * 2D Calm Keepsake mode for prefers-reduced-motion users, devices without WebGL,
@@ -45,6 +46,7 @@ export function createFallbackView({
   root.appendChild(list);
 
   const entries = [];
+  const nativeVideos = [];
   const isTouchDevice = () => window.matchMedia('(pointer: coarse)').matches;
   let preferSound = true;
   let userUnlockedAudio = false;
@@ -103,6 +105,11 @@ export function createFallbackView({
   function playItemVideo(item) {
     const vid = item.mediaEl;
     if (!vid.src || item.userPaused) return;
+    if (item.scene.isNativeMedia && !nativePreload.canAutoplay(vid)) {
+      item.decryptingPill.classList.add('is-visible');
+      return;
+    }
+    item.decryptingPill.classList.remove('is-visible');
     const playGen = item.gen;
     const shouldTryUnmuted = vid.dataset.hasAudio === 'true' && preferSound && (!isTouchDevice() || userUnlockedAudio);
     vid.muted = !shouldTryUnmuted;
@@ -141,14 +148,9 @@ export function createFallbackView({
     try {
       if (item.scene.mediaType === 'video') {
         if (item.scene.isNativeMedia && item.scene.mediaUrl) {
-          if (item.scene.abortInFlightVideo) {
-            item.scene.abortInFlightVideo();
-          }
           if (item.scene.posterUrl) {
             item.mediaEl.poster = item.scene.posterUrl;
           }
-          item.mediaEl.src = item.scene.mediaUrl;
-          item.mediaEl.load();
         } else {
           if (item.scene.hasPoster && item.scene.loadPosterUrl) {
             const posterUrl = await item.scene.loadPosterUrl({ priority });
@@ -216,6 +218,7 @@ export function createFallbackView({
       } else {
         const imgUrl = await item.scene.loadMediaUrl({ priority });
         if (destroyed || gen !== item.gen) return;
+        item.mediaEl.fetchPriority = priority;
         item.mediaEl.src = imgUrl;
       }
       item.state = 'loaded';
@@ -289,11 +292,14 @@ export function createFallbackView({
     (obsEntries) => {
       if (destroyed) return;
       for (const entry of obsEntries) {
-        if (!entry.isIntersecting) continue;
         const idx = Number(entry.target.dataset.sceneIndex);
-        if (Number.isInteger(idx) && entries[idx]) {
-          loadEntryMedia(entries[idx], { priority: 'high' });
-          syncProgressiveWindow(idx);
+        const item = entries[idx];
+        if (!item) continue;
+        if (entry.isIntersecting) {
+          loadEntryMedia(item, { priority: 'high' });
+          if (!item.scene.isNativeMedia) syncProgressiveWindow(idx);
+        } else if (item.scene.isNativeMedia && item.scene.mediaType === 'image' && !item.mediaEl.complete) {
+          releaseEntryMedia(item);
         }
       }
     },
@@ -304,23 +310,27 @@ export function createFallbackView({
     (obsEntries) => {
       if (destroyed) return;
       for (const entry of obsEntries) {
-        entry.target.classList.toggle('is-in-view', entry.isIntersecting);
+        const focused = entry.isIntersecting && entry.intersectionRatio >= 0.45;
+        entry.target.classList.toggle('is-in-view', focused);
         const idx = Number(entry.target.dataset.sceneIndex);
-        if (entry.isIntersecting && entry.intersectionRatio > 0.45 && Number.isInteger(idx) && onActiveSceneChange) {
-          onActiveSceneChange(idx);
+        if (focused && entries[idx]) {
+          nativePreload.focus(idx);
+          onActiveSceneChange?.(idx);
         }
         const item = entries[idx];
         if (!item || item.scene.mediaType !== 'video') continue;
 
         const vid = item.mediaEl;
-        if (entry.isIntersecting && entry.intersectionRatio > 0.45 && vid.src) {
+        if (focused && vid.src) {
+          if (item.scene.isNativeMedia && vid.error) vid.load();
           playItemVideo(item);
         } else {
           vid.pause();
+          item.decryptingPill.classList.remove('is-visible');
         }
       }
     },
-    { threshold: [0.15, 0.5] }
+    { threshold: 0.45 }
   );
 
   scenes.forEach((scene, idx) => {
@@ -374,9 +384,11 @@ export function createFallbackView({
       video.setAttribute('muted', '');
       video.loop = true;
       video.preload = 'auto';
+      if (scene.isNativeMedia) nativeVideos.push({ index: idx, scene, video });
       video.dataset.hasAudio = String(Boolean(scene.hasAudio));
       video.className = 'fallback-video';
       applyObjectPosition(video, scene.objectPosition);
+      video.addEventListener('playing', () => item.decryptingPill.classList.remove('is-visible'));
       video.addEventListener('loadedmetadata', () => {
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           mediaWrap.style.setProperty('--media-aspect', String(video.videoWidth / video.videoHeight));
@@ -479,36 +491,17 @@ export function createFallbackView({
   });
 
   const startIndex = Math.max(0, Math.min(Math.max(0, entries.length - 1), initialSceneIndex));
+  const nativePreload = createNativeVideoPreload(nativeVideos, (index) => {
+    const item = entries[index];
+    if (!destroyed && item.mediaEl.paused && item.article.classList.contains('is-in-view')) {
+      playItemVideo(item);
+    }
+  });
   if (entries.length > 0) {
     syncProgressiveWindow(startIndex);
     const isNative = Boolean(entries[0].scene.isNativeMedia);
     if (isNative) {
-      // Preload native <video preload="auto"> elements sequentially (Video 1 -> 2 -> 3)
-      // directly in the browser's C++ media engine (never competing JS fetch()).
-      const videoEntries = entries.filter((e) => e.scene.mediaType === 'video');
-      let vIdx = 0;
-      const kickNext2DVideo = () => {
-        if (destroyed || vIdx >= videoEntries.length) return;
-        const item = videoEntries[vIdx++];
-        if (item.state === 'idle') {
-          loadEntryMedia(item, { priority: 'low' });
-        }
-        const vid = item.mediaEl;
-        let advanced = false;
-        const advance = () => {
-          if (advanced || destroyed) return;
-          advanced = true;
-          kickNext2DVideo();
-        };
-        if (vid.readyState >= 4) {
-          advance();
-        } else {
-          vid.addEventListener('canplaythrough', advance, { once: true });
-          vid.addEventListener('error', advance, { once: true });
-          setTimeout(advance, 18000);
-        }
-      };
-      setTimeout(kickNext2DVideo, 700);
+      nativePreload.focus(startIndex);
     } else {
       // Encrypted mode: quietly pre-decrypt upcoming photos and ALL streaming video chunks
       setTimeout(async () => {
@@ -579,6 +572,7 @@ export function createFallbackView({
     },
     destroy() {
       destroyed = true;
+      nativePreload.destroy();
       window.removeEventListener('resize', onViewportResize);
       window.removeEventListener('orientationchange', onViewportResize);
       preloadObserver.disconnect();

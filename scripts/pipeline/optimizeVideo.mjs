@@ -139,6 +139,7 @@ async function transcodeOnce(
     maxDimension,
     keepAudio,
     fragmented = false,
+    compact = false,
     maxrateK = DEFAULT_VIDEO_MAXRATE_K,
     bufsizeK = DEFAULT_VIDEO_BUFSIZE_K,
   }
@@ -168,7 +169,7 @@ async function transcodeOnce(
 
   // Strip ALL container/stream metadata, chapters, timed metadata (e.g. Apple/Pixel GPS, mett streams),
   // and ffmpeg encoder tags.
-  // - Native mode (fragmented=false): standard progressive +faststart MP4 (moov atom at byte 0)
+  // - Native mode (fragmented=false): standard progressive +faststart MP4 (moov before mdat)
   //   for optimal native browser <video> byte-range streaming, seeking, looping, and HTTP caching.
   // - Encrypted MSE mode (fragmented=true): 2-second keyframe-aligned fMP4 chunks.
   const gopFrames = targetFps * 2;
@@ -205,7 +206,10 @@ async function transcodeOnce(
   );
 
   if (keepAudio && probe.hasAudio) {
-    args.push('-c:a', 'aac', '-b:a', '80k', '-ac', '2', '-ar', '48000');
+    args.push(
+      '-c:a', 'aac', '-b:a', compact ? '32k' : '80k',
+      '-ac', compact ? '1' : '2', '-ar', compact ? '32000' : '48000'
+    );
   }
 
   args.push(outputPath);
@@ -332,6 +336,7 @@ export async function optimizeVideoFile(filePath, {
   keepAudio = true,
   generatePoster = true,
   fragmented = false,
+  compact = false,
 } = {}) {
   const rawStat = await fs.stat(filePath);
   const rawBytes = rawStat.size;
@@ -340,7 +345,10 @@ export async function optimizeVideoFile(filePath, {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ejb-video-'));
   try {
     const outPath = path.join(tempDir, 'out.mp4');
-    const attempts = [
+    // Leave room for the photos sharing a ~32 KiB/s connection with a playing clip.
+    const attempts = compact ? [
+      { crf: 26, preset: 'slow', maxDimension: Math.min(432, maxDimension), maxrateK: 128, bufsizeK: 192 },
+    ] : [
       { crf: 27, preset: 'slow', maxDimension, maxrateK: DEFAULT_VIDEO_MAXRATE_K, bufsizeK: DEFAULT_VIDEO_BUFSIZE_K },
       { crf: 29, preset: 'slow', maxDimension, maxrateK: 420, bufsizeK: 840 },
       { crf: 31, preset: 'medium', maxDimension: Math.min(maxDimension, 640), maxrateK: 340, bufsizeK: 680 },
@@ -352,13 +360,10 @@ export async function optimizeVideoFile(filePath, {
     for (const attempt of attempts) {
       chosenAttempt = attempt;
       await transcodeOnce(filePath, outPath, inputProbe, {
-        crf: attempt.crf,
-        preset: attempt.preset,
-        maxDimension: attempt.maxDimension,
-        maxrateK: attempt.maxrateK,
-        bufsizeK: attempt.bufsizeK,
+        ...attempt,
         keepAudio,
         fragmented,
+        compact,
       });
       outStat = await fs.stat(outPath);
       if (outStat.size <= targetMaxBytes) {

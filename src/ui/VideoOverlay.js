@@ -1,5 +1,6 @@
 import { diagLog } from '../utils/diag.js';
 import { attachStreamingVideo, canUseStreamingMse } from '../crypto/streamVideo.js';
+import { createNativeVideoPreload } from './nativeVideoPreload.js';
 
 /**
  * Projects crisp hardware-accelerated DOM <video playsinline> (and CORS fallback <img>
@@ -60,10 +61,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   const isTouchDevice = () => window.matchMedia('(pointer: coarse)').matches;
 
   let activeVideo = sharedVideo;
-  const nativePool = new Map(); // sceneId -> { video, scene, srcAttached, preloadDone }
-  let nativePreloadQueue = [];
-  let nativePreloadTimer = null;
-  let nativePreloadAdvanceTimer = null;
+  const nativePool = new Map();
+  let nativePreload = null;
 
   let currentSceneId = null;
   let currentSceneRef = null;
@@ -192,7 +191,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     vid.addEventListener('loadedmetadata', () => {
       const sid = boundScene ? boundScene.id : currentSceneId;
       diagLog(`VID #${sid} meta ${vid.videoWidth}x${vid.videoHeight} rs=${vid.readyState}`);
-      if (vid !== activeVideo) return;
+      if (vid !== activeVideo || currentMode !== 'video') return;
       if (vid.videoWidth > 0 && vid.videoHeight > 0) {
         codecNotice.classList.remove('is-visible');
         if (activePortalRef) {
@@ -206,16 +205,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     });
 
     const markReady = () => {
-      if (vid !== activeVideo) return;
-      if (vid.readyState >= 2 && vid.videoWidth > 0) {
-        clearTimeout(pillDelayTimer);
-        mediaHasFrame = true;
-        frame.classList.remove('is-loading-blob');
-        decryptingPill.classList.remove('is-visible');
-        if (currentSceneRef?.hasAudio) {
-          controlsBar.style.display = 'flex';
-        }
-      }
+      if (vid === activeVideo && currentMode === 'video') markVideoFrameReady();
     };
     vid.addEventListener('loadeddata', markReady);
     vid.addEventListener('canplay', markReady);
@@ -265,43 +255,21 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
   function markVideoFrameReady() {
     if (activeVideo.readyState >= 2 && activeVideo.videoWidth > 0) {
-      clearTimeout(pillDelayTimer);
       mediaHasFrame = true;
       frame.classList.remove('is-loading-blob');
-      decryptingPill.classList.remove('is-visible');
+      if (!nativePreload || nativePreload.canAutoplay(activeVideo)) {
+        clearTimeout(pillDelayTimer);
+        decryptingPill.classList.remove('is-visible');
+      }
       if (currentSceneRef?.hasAudio) {
         controlsBar.style.display = 'flex';
       }
     }
   }
 
-  function attachNativeEntrySrc(entry) {
-    if (!entry || entry.srcAttached) return;
-    entry.srcAttached = true;
-    entry.video.dataset.srcUrl = entry.scene.mediaUrl;
-    entry.video.src = entry.scene.mediaUrl;
-    entry.video.load();
-    diagLog(`NAT-PRELOAD #${entry.scene.id}`);
-  }
-
-  function pumpNextNativePreload() {
-    clearTimeout(nativePreloadAdvanceTimer);
-    const next = nativePreloadQueue.find((e) => !e.srcAttached);
-    if (!next) return;
-    attachNativeEntrySrc(next);
-    // Safety fallback so a slow video never permanently blocks the next video from preloading
-    nativePreloadAdvanceTimer = setTimeout(() => {
-      if (!next.preloadDone) {
-        next.preloadDone = true;
-        pumpNextNativePreload();
-      }
-    }, 18000);
-  }
-
   function clearNativePool() {
-    clearTimeout(nativePreloadTimer);
-    clearTimeout(nativePreloadAdvanceTimer);
-    nativePreloadQueue = [];
+    nativePreload?.destroy();
+    nativePreload = null;
     for (const entry of nativePool.values()) {
       entry.video.pause();
       entry.video.removeAttribute('src');
@@ -312,16 +280,11 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     activeVideo = sharedVideo;
   }
 
-  /**
-   * Registers persistent native <video preload="auto"> elements (1 per video scene)
-   * and preloads them sequentially (Video 1 -> 2 -> 3) in the browser's C++ media engine
-   * without ever clearing src or wiping their buffer on scroll.
-   */
   function setScenes(scenes) {
     clearNativePool();
     if (!Array.isArray(scenes) || !scenes.length) return;
 
-    for (const scene of scenes) {
+    for (const [index, scene] of scenes.entries()) {
       if (!scene.isNativeMedia || scene.mediaType !== 'video' || !scene.mediaUrl) continue;
       const vid = document.createElement('video');
       vid.className = 'projected-video is-parked-video';
@@ -332,53 +295,14 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       vid.setAttribute('muted', '');
       vid.loop = true;
       vid.preload = 'auto';
-      if (scene.posterUrl) {
-        vid.poster = scene.posterUrl;
-      }
       applyObjectPosition(vid, scene.objectPosition);
       frame.insertBefore(vid, fallbackImg);
-
-      const entry = {
-        video: vid,
-        scene,
-        srcAttached: false,
-        preloadDone: false,
-      };
-
-      const checkPreloadDone = () => {
-        if (entry.preloadDone) return;
-        const dur = vid.duration || 0;
-        const bufEnd = vid.buffered.length > 0 ? vid.buffered.end(vid.buffered.length - 1) : 0;
-        if (vid.readyState >= 4 || (dur > 0 && bufEnd >= dur * 0.9)) {
-          entry.preloadDone = true;
-          diagLog(`NAT-READY #${scene.id} buf=${bufEnd.toFixed(1)}/${dur.toFixed(1)}s`);
-          pumpNextNativePreload();
-        }
-      };
-      vid.addEventListener('canplaythrough', checkPreloadDone);
-      vid.addEventListener('progress', checkPreloadDone);
-      vid.addEventListener('error', () => {
-        if (!entry.preloadDone) {
-          entry.preloadDone = true;
-          pumpNextNativePreload();
-        }
-      });
-
       wireVideoEvents(vid, scene);
-      nativePool.set(scene.id, entry);
-      nativePreloadQueue.push(entry);
+      nativePool.set(scene.id, { index, scene, video: vid });
     }
 
-    if (nativePreloadQueue.length > 0) {
-      // Keep sharedVideo parked while persistent native video pool is active
-      sharedVideo.classList.add('is-parked-video');
-      // Give Scene 1 photo 700ms head start, then start buffering Video 1 natively
-      nativePreloadTimer = setTimeout(() => {
-        pumpNextNativePreload();
-      }, 700);
-    } else {
-      sharedVideo.classList.remove('is-parked-video');
-    }
+    sharedVideo.classList.toggle('is-parked-video', nativePool.size > 0);
+    if (nativePool.size) nativePreload = createNativeVideoPreload([...nativePool.values()]);
   }
 
   function parkAllVideosExcept(keepVideo) {
@@ -421,6 +345,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     if (activeVideo !== sharedVideo) {
       activeVideo.pause();
       activeVideo.classList.add('is-parked-video');
+      activeVideo = sharedVideo;
       return;
     }
     sharedVideo.pause();
@@ -537,9 +462,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       parkAllVideosExcept(activeVideo);
       activeVideo.classList.remove('is-parked-video');
       applyObjectPosition(activeVideo, scene.objectPosition);
-      if (!pooled.srcAttached) {
-        attachNativeEntrySrc(pooled);
-      }
+      if (scene.posterUrl && !activeVideo.hasAttribute('poster')) activeVideo.poster = scene.posterUrl;
+      if (activeVideo.error) activeVideo.load();
 
       const bufEnd = activeVideo.buffered.length > 0
         ? activeVideo.buffered.end(activeVideo.buffered.length - 1).toFixed(1)
@@ -558,12 +482,12 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
         progressFill.style.width = '0%';
       }
 
-      if (activeVideo.readyState >= 2) {
-        markVideoFrameReady();
-      } else {
+      markVideoFrameReady();
+      if (!mediaHasFrame || !nativePreload.canAutoplay(activeVideo)) {
         decryptingPill.classList.remove('is-visible');
         pillDelayTimer = setTimeout(() => {
-          if (gen === bindGen && currentSceneId === scene.id && !mediaHasFrame) {
+          if (gen === bindGen && currentSceneId === scene.id && !userPaused &&
+              (!mediaHasFrame || !nativePreload.canAutoplay(activeVideo))) {
             decryptingLabel.textContent = 'Loading video…';
             decryptingPill.classList.add('is-visible');
           }
@@ -702,7 +626,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     }
   }
 
-  function update({ unlocked, activeFocus, activeScene, activePortal, activeBounds }) {
+  function update({ unlocked, activeIndex, sceneFloat, activeFocus, activeScene, activePortal, activeBounds }) {
+    if (unlocked) nativePreload?.focus(activeIndex);
     activePortalRef = activePortal || null;
     if (!unlocked || !activeScene || !activePortal || !activeBounds) {
       hide(true);
@@ -717,7 +642,10 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       return;
     }
 
-    const alpha = Math.max(0, Math.min(1, (activeFocus - 0.55) / 0.3));
+    // Activate an approaching video even if scrolling stops short of center.
+    // Keep the earlier fade-out as the camera passes through the portal.
+    const fadeStart = isVideo && activeScene.isNativeMedia && sceneFloat < activeIndex ? 0.25 : 0.55;
+    const alpha = Math.max(0, Math.min(1, (activeFocus - fadeStart) / 0.3));
     if (alpha <= 0.01) {
       // Keep bound if still on same scene, pause & park if scrolled away
       hide(currentSceneId !== activeScene.id);
@@ -736,7 +664,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       bindVideoScene(activeScene, activePortal);
     } else if (isFallbackImg && currentSceneId !== activeScene.id) {
       bindFallbackImage(activeScene, activePortal);
-    } else if (isVideo && activePortal.resolvedMediaUrl && activeVideo.poster !== activePortal.resolvedMediaUrl) {
+    } else if (isVideo && activePortal.resolvedMediaUrl && activeVideo.getAttribute('poster') !== activePortal.resolvedMediaUrl) {
       activeVideo.poster = activePortal.resolvedMediaUrl;
     }
 
@@ -778,7 +706,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
     const vid = activeVideo;
     const canAttemptPlay = activeStream ? streamReady : Boolean(vid.dataset.srcUrl);
-    if (isVideo && alpha > 0.65 && !userPaused && !playPending && vid.paused && canAttemptPlay) {
+    if (isVideo && alpha > 0.65 && !document.hidden && !userPaused && !playPending && vid.paused && canAttemptPlay) {
+      if (activeScene.isNativeMedia && nativePreload && !nativePreload.canAutoplay(vid)) return;
       playPending = true;
       const playGen = bindGen;
       vid.play().then(() => {

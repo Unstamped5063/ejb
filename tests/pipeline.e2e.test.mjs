@@ -513,6 +513,12 @@ test('End-to-end native mode: story text & opaque /m/ URLs stay AES-256-GCM encr
     assert.match(await unlocked.scenes[0].loadMediaUrl(), /^\/m\/m-[0-9a-f]{24}\.webp$/);
     assert.match(await unlocked.scenes[1].loadMediaUrl(), /^\/m\/m-[0-9a-f]{24}\.mp4$/);
     assert.match(await unlocked.scenes[1].loadPosterUrl(), /^\/m\/m-[0-9a-f]{24}\.webp$/);
+    const compact = await ds.unlock(passphrase, { compactMedia: true });
+    for (const [i, scene] of compact.scenes.entries()) {
+      assert.equal(await scene.loadMediaUrl(), `/m/compact/${path.basename(unlocked.scenes[i].mediaUrl)}`);
+      assert.equal(scene.text, unlocked.scenes[i].text);
+    }
+    assert.equal(await compact.scenes[1].loadPosterUrl(), `/m/compact/${path.basename(unlocked.scenes[1].posterUrl)}`);
     ds.dispose();
   } finally {
     await fs.rm(workDir, { recursive: true, force: true });

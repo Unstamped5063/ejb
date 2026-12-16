@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { mapUnlockError } from '../src/ui/UnlockGate.js';
+import { createNativeVideoPreload } from '../src/ui/nativeVideoPreload.js';
 import { DecryptionError } from '../src/crypto/envelope.js';
 import { createEncryptedDataSource } from '../src/data/encryptedAdapter.js';
 import {
@@ -185,7 +186,43 @@ test('Progressive decryption: posters load independently of heavy videos, granul
   }
 });
 
-test('Production vite build produces zero plaintext, zero source maps, strict CSP, and preserves pi-backup/ & CNAME', async () => {
+test('Native preloading waits for continuous video data, skips distant clips and follows jumps', () => {
+  const entries = [2, 3, 14].map((index) => {
+    const scene = { id: index + 1, mediaUrl: `/clip-${index}.mp4` };
+    const video = Object.assign(new EventTarget(), {
+      dataset: {},
+      hasAttribute(name) { return Boolean(this[name]); },
+      readyState: 4,
+      networkState: 2,
+      NETWORK_IDLE: 1,
+      duration: 14,
+      buffered: { length: 2, start: (n) => n ? 12 : 0, end: (n) => n ? 14 : 2 },
+    });
+    return { index, scene, video };
+  });
+  const [first, next, distant] = entries;
+  const preload = createNativeVideoPreload(entries);
+  assert.ok(entries.every(({ video }) => !video.src));
+  preload.focus(0);
+  assert.equal(first.video.src, first.scene.mediaUrl);
+  first.video.dispatchEvent(new Event('canplaythrough'));
+  assert.equal(preload.canAutoplay(first.video), false);
+  first.video.buffered = { length: 1, start: () => 0, end: () => 4 };
+  first.video.dispatchEvent(new Event('progress'));
+  assert.equal(preload.canAutoplay(first.video), true);
+  assert.ok(!next.video.src, 'A predicted or discontinuous buffer must not start another clip');
+  first.video.buffered = { length: 1, start: () => 0, end: () => 14 };
+  first.video.dispatchEvent(new Event('progress'));
+  assert.equal(next.video.src, next.scene.mediaUrl);
+  assert.ok(!distant.video.src);
+  preload.focus(distant.index);
+  assert.equal(distant.video.src, distant.scene.mediaUrl, 'A jumped-to clip must not wait behind an offscreen one');
+  distant.video.dispatchEvent(new Event('suspend'));
+  assert.equal(preload.canAutoplay(distant.video), true, 'A mobile preload cap must not deadlock playback');
+  preload.destroy();
+});
+
+test('Production build keeps story and media paths out of the bundle and preserves CSP, pi-backup/ & CNAME', async () => {
   await execFileAsync('npm', ['run', 'build'], { cwd: REPO_ROOT });
 
   const distDir = path.join(REPO_ROOT, 'dist');
@@ -203,17 +240,21 @@ test('Production vite build produces zero plaintext, zero source maps, strict CS
   assert.match(robotsTxt, /Allow:\s*\/pi-backup\//i);
   assert.match(robotsTxt, /Disallow:\s*\/m\//i);
 
-  // Zero source maps or human-named/raw media files in dist/
-  // Only opaque 128-bit random optimized media under m/m-<24hex>.(webp|avif|mp4) is allowed.
-  const allowedOpaqueNativeMedia = /^m\/m-[0-9a-f]{24}\.(webp|avif|mp4)$/;
+  const allowedOpaqueNativeMedia = /^m\/(compact\/)?(m-[0-9a-f]{24}\.(?:webp|avif|mp4))$/;
   for (const rel of relFiles) {
     if (rel.startsWith('pi-backup/')) continue;
     assert.equal(rel.endsWith('.map'), false, `Source map leaked in dist/: ${rel}`);
     if (/\.(mp4|mov|jpe?g|png|webp|avif|heic)$/i.test(rel)) {
-      assert.ok(
-        allowedOpaqueNativeMedia.test(rel),
-        `Non-opaque or unallowed plaintext media in dist/: ${rel}`
-      );
+      const match = rel.match(allowedOpaqueNativeMedia);
+      assert.ok(match, `Non-opaque or unallowed plaintext media in dist/: ${rel}`);
+      const original = `m/${match[2]}`;
+      const compact = `m/compact/${match[2]}`;
+      assert.ok(relFiles.has(original) && relFiles.has(compact), 'Every native asset needs both renditions');
+      if (rel === compact) {
+        const small = await fs.stat(path.join(distDir, compact));
+        const full = await fs.stat(path.join(distDir, original));
+        assert.ok(small.size > 0 && small.size <= full.size);
+      }
     }
   }
 
@@ -252,7 +293,7 @@ test('Production vite build produces zero plaintext, zero source maps, strict CS
 
     const text = await fs.readFile(fullPath, 'utf8');
     assert.equal(
-      /\/m\/m-[0-9a-f]{24}\.(webp|avif|mp4)/i.test(text),
+      /\/m\/(?:compact\/)?m-[0-9a-f]{24}\.(webp|avif|mp4)/i.test(text),
       false,
       `Opaque media URL leaked into plaintext bundle dist/${rel}`
     );

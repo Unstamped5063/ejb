@@ -7,6 +7,23 @@ import { createMediaOverlay } from './ui/VideoOverlay.js';
 import { createFallbackView } from './ui/FallbackView.js';
 import { initDiagnostics, diagLog } from './utils/diag.js';
 
+function preferCompactMedia() {
+  const net = navigator.connection;
+  if (net?.saveData || /[23]g$/.test(net?.effectiveType) || (net?.downlink > 0 && net.downlink < 2)) {
+    return true;
+  }
+  if (!window.matchMedia('(max-width: 768px), (pointer: coarse)').matches) return false;
+
+  // On phones require headroom for a ~77 KiB/s clip plus photos. Cached
+  // resources don't measure throughput, and a slow manifest suggests high latency.
+  const resources = performance.getEntriesByType('resource');
+  const fastScript = resources.some((r) => r.initiatorType === 'script' &&
+    r.transferSize > 32 * 1024 && r.encodedBodySize >= 240 * r.duration);
+  const fastManifest = resources.some((r) => r.name === `${location.origin}/encrypted/story.enc` &&
+    r.transferSize > 300 && r.duration <= 160);
+  return !(fastScript && fastManifest);
+}
+
 function init() {
   const app = document.getElementById('app');
   if (!app) return;
@@ -134,7 +151,12 @@ function init() {
       if (preloadFirst && manifest.scenes.length > 0) {
         try {
           const first = manifest.scenes[0];
-          await (first.hasPoster && first.loadPosterUrl ? first.loadPosterUrl() : first.loadMediaUrl());
+          const url = await (first.hasPoster && first.loadPosterUrl ? first.loadPosterUrl() : first.loadMediaUrl());
+          if (first.isNativeMedia && (first.mediaType === 'image' || first.hasPoster)) {
+            const opening = new Image();
+            opening.src = url;
+            await opening.decode();
+          }
         } catch {
           // Proceed cleanly
         }
@@ -204,8 +226,10 @@ function init() {
     container: app,
     metadata: dataSource.getGateMetadata(),
     async onSubmit(passphrase, { setStatus }) {
-      const manifest = await dataSource.unlock(passphrase);
-      setStatus('Decrypting opening memory…');
+      const compactMedia = import.meta.env.PROD && preferCompactMedia();
+      const manifest = await dataSource.unlock(passphrase, { compactMedia });
+      diagLog(`unlock ${manifest.mediaMode}${manifest.mediaMode === 'native' && compactMedia ? ' compact' : ''}`);
+      setStatus('Loading opening memory…');
       await mountUnlockedExperience(manifest, { instant: false, preloadFirst: true });
     },
   });

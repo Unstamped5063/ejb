@@ -1,6 +1,10 @@
 import { defineConfig } from 'vite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { optimizeImageFile } from './scripts/pipeline/optimizeImage.mjs';
+import { optimizeVideoFile } from './scripts/pipeline/optimizeVideo.mjs';
+
+const NATIVE_FILE = /^m-[0-9a-f]{24}\.(webp|avif|mp4)$/;
 
 const PROD_CSP = [
   "default-src 'self'",
@@ -59,9 +63,28 @@ function walkFiles(dir) {
   return results;
 }
 
+// Derive smaller renditions only from already-published assets. The encrypted
+// manifest remains the only place mapping the opaque names to scenes.
+async function buildCompactMedia(mediaDir) {
+  if (!fs.existsSync(mediaDir)) return;
+  const compactDir = path.join(mediaDir, 'compact');
+  fs.mkdirSync(compactDir, { recursive: true });
+  for (const file of fs.readdirSync(mediaDir, { withFileTypes: true })) {
+    if (!file.isFile() || !NATIVE_FILE.test(file.name)) continue;
+    const src = path.join(mediaDir, file.name);
+    const dest = path.join(compactDir, file.name);
+    const format = path.extname(file.name).slice(1);
+    const { buffer, rawBytes } = format === 'mp4'
+      ? await optimizeVideoFile(src, { compact: true, generatePoster: false })
+      : await optimizeImageFile(src, { maxDimension: 576, targetMaxBytes: 18 * 1024, format });
+    if (buffer.byteLength < rawBytes) fs.writeFileSync(dest, buffer);
+    else fs.copyFileSync(src, dest);
+  }
+}
+
 /**
  * Guarantees critical root static assets (CNAME, favicon.ico, pi-backup/)
- * are always copied into dist/ and verifies production zero-knowledge hygiene.
+ * are always copied into dist/ and verifies production build hygiene.
  */
 function preserveStaticSiteAssets() {
   const rootDir = process.cwd();
@@ -123,6 +146,9 @@ function preserveStaticSiteAssets() {
         fs.createReadStream(realTarget).pipe(res);
       });
     },
+    async writeBundle() {
+      await buildCompactMedia(path.join(distDir, 'm'));
+    },
     closeBundle() {
       const filesToCopy = ['CNAME', 'favicon.ico'];
       for (const file of filesToCopy) {
@@ -153,18 +179,21 @@ function preserveStaticSiteAssets() {
 
       // Build privacy & hygiene check:
       // - Never ship source maps, third-party photo URLs, or human-named/raw media in dist/.
-      // - Only opaque 128-bit random optimized media under m/m-<24hex>.(webp|avif|mp4) is allowed
-      //   (whose URLs live exclusively inside AES-256-GCM encrypted encrypted/story.enc).
+      // - Only opaque native filenames and their matching compact renditions are allowed.
       const builtFiles = walkFiles(distDir);
-      const allowedOpaqueNativeMedia = /^m\/m-[0-9a-f]{24}\.(webp|avif|mp4)$/;
       const forbiddenExts = new Set(['.map', '.mp4', '.mov', '.jpg', '.jpeg', '.png', '.webp', '.avif', '.heic']);
       for (const filePath of builtFiles) {
         const rel = path.relative(distDir, filePath).split(path.sep).join('/');
         if (rel.startsWith('pi-backup/')) continue;
 
         const ext = path.extname(filePath).toLowerCase();
-        if (forbiddenExts.has(ext) && !allowedOpaqueNativeMedia.test(rel)) {
-          throw new Error(`Build privacy check failed: forbidden artifact in dist/: ${rel}`);
+        if (forbiddenExts.has(ext)) {
+          const name = path.basename(filePath);
+          const original = `m/${name}`;
+          const compact = rel === `m/compact/${name}` && fs.existsSync(path.join(distDir, original));
+          if (!NATIVE_FILE.test(name) || (rel !== original && !compact)) {
+            throw new Error(`Build privacy check failed: forbidden artifact in dist/: ${rel}`);
+          }
         }
 
         if (ext === '.js' || ext === '.html' || ext === '.css') {
@@ -175,7 +204,7 @@ function preserveStaticSiteAssets() {
           if (content.includes('story-data.js') || content.includes('private-assets')) {
             throw new Error(`Build privacy check failed: private/legacy asset reference leaked in dist/${rel}`);
           }
-          if (/\/m\/m-[0-9a-f]{24}\.(webp|avif|mp4)/i.test(content)) {
+          if (/\/m\/(?:compact\/)?m-[0-9a-f]{24}\.(webp|avif|mp4)/i.test(content)) {
             throw new Error(`Build privacy check failed: opaque media URL leaked in plaintext dist/${rel}`);
           }
         }

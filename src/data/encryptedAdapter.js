@@ -13,15 +13,14 @@
 
 import { MediaVault } from '../crypto/mediaVault.js';
 import { DecryptionError } from '../crypto/envelope.js';
-import { diagLog } from '../utils/diag.js';
 
 const SAFE_NATIVE_MEDIA_URL_RE = /^\/m\/m-[0-9a-f]{24}\.(webp|avif|mp4)$/;
 
-function assertSafeNativeUrl(url) {
+function nativeMediaUrl(url, compact) {
   if (typeof url !== 'string' || !SAFE_NATIVE_MEDIA_URL_RE.test(url)) {
     throw new DecryptionError('Decrypted manifest contains an invalid media path.', 'INVALID_MANIFEST');
   }
-  return url;
+  return compact ? url.replace('/m/', '/m/compact/') : url;
 }
 
 const DEFAULT_PUBLIC_GATE_METADATA = Object.freeze({
@@ -43,24 +42,6 @@ export function createEncryptedDataSource({
     urlApi,
     registerUnloadHooks,
   });
-  const nativeWarmControllers = new Map();
-  const nativeWarmedUrls = new Set();
-  const fetchFn = fetchImpl || ((...args) => globalThis.fetch(...args));
-
-  function abortNativeWarm(url) {
-    const controller = nativeWarmControllers.get(url);
-    if (controller) {
-      controller.abort();
-      nativeWarmControllers.delete(url);
-    }
-  }
-
-  function abortAllNativeWarms() {
-    for (const controller of nativeWarmControllers.values()) {
-      controller.abort();
-    }
-    nativeWarmControllers.clear();
-  }
 
   return {
     isMockup: false,
@@ -87,7 +68,7 @@ export function createEncryptedDataSource({
       throw new Error('Encrypted card requires passphrase entry to unlock.');
     },
 
-    async unlock(passphrase) {
+    async unlock(passphrase, { compactMedia = false } = {}) {
       const rawManifest = await vault.unlock(passphrase);
 
       return {
@@ -101,8 +82,8 @@ export function createEncryptedDataSource({
         scenes: rawManifest.scenes.map((scene) => {
           // Native opaque media mode: URLs were encrypted in story.enc and load natively via <img>/<video>
           if (scene.mediaUrl) {
-            const mediaUrl = assertSafeNativeUrl(scene.mediaUrl);
-            const posterUrl = scene.posterUrl ? assertSafeNativeUrl(scene.posterUrl) : null;
+            const mediaUrl = nativeMediaUrl(scene.mediaUrl, compactMedia);
+            const posterUrl = scene.posterUrl ? nativeMediaUrl(scene.posterUrl, compactMedia) : null;
 
             return {
               id: scene.id,
@@ -129,65 +110,6 @@ export function createEncryptedDataSource({
 
               async loadPosterUrl() {
                 return posterUrl;
-              },
-
-              isNativeWarmed() {
-                return nativeWarmedUrls.has(mediaUrl);
-              },
-
-              /**
-               * Quietly warms a native MP4 into the browser's HTTP disk cache before the user
-               * scrolls to it. Aborts immediately via abortInFlightVideo() if the user arrives
-               * early so native <video src> byte-range streaming never contends with the warm fetch.
-               */
-              async prewarmNativeVideo() {
-                if (scene.mediaType !== 'video' || nativeWarmedUrls.has(mediaUrl)) return true;
-                if (nativeWarmControllers.has(mediaUrl)) return false;
-                const controller = new AbortController();
-                nativeWarmControllers.set(mediaUrl, controller);
-                const t0 = performance.now();
-                try {
-                  const res = await fetchFn(mediaUrl, {
-                    credentials: 'omit',
-                    referrerPolicy: 'no-referrer',
-                    cache: 'default',
-                    signal: controller.signal,
-                  });
-                  if (!res.ok) return false;
-                  const buf = await res.arrayBuffer();
-                  if (controller.signal.aborted) return false;
-                  nativeWarmedUrls.add(mediaUrl);
-                  diagLog(`WARM-VID #${scene.id} ${Math.round(buf.byteLength / 1024)}KB ${Math.round(performance.now() - t0)}ms`);
-                  return true;
-                } catch {
-                  return false;
-                } finally {
-                  if (nativeWarmControllers.get(mediaUrl) === controller) {
-                    nativeWarmControllers.delete(mediaUrl);
-                  }
-                }
-              },
-
-              abortInFlightVideo() {
-                abortNativeWarm(mediaUrl);
-              },
-
-              abortInFlightStream() {
-                abortNativeWarm(mediaUrl);
-              },
-
-              waitForHighPriorityIdle() {
-                return Promise.resolve();
-              },
-
-              releaseVideoUrl() {
-                abortNativeWarm(mediaUrl);
-              },
-
-              releasePosterUrl() {},
-
-              releaseMediaUrl() {
-                abortNativeWarm(mediaUrl);
               },
             };
           }
@@ -273,8 +195,6 @@ export function createEncryptedDataSource({
     },
 
     dispose() {
-      abortAllNativeWarms();
-      nativeWarmedUrls.clear();
       vault.dispose();
     },
   };

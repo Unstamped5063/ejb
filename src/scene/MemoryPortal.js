@@ -107,6 +107,7 @@ export class MemoryPortal {
 
     this.loadState = 'idle'; // idle | loading | loaded | fallback
     this.loadGen = 0;
+    this.cancelImageLoad = null;
     this.loadPromise = null;
     this.videoGen = 0;
     this.resolvedMediaUrl = null;
@@ -278,7 +279,7 @@ export class MemoryPortal {
             if (gen !== this.loadGen) return;
             if (posterUrl) {
               this.resolvedMediaUrl = posterUrl;
-              await this.loadImageTexture(posterUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight, isMobile);
+              await this.loadImageTexture(posterUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight, isMobile, priority);
               return;
             }
           }
@@ -291,7 +292,7 @@ export class MemoryPortal {
           const mediaUrl = this.resolvedMediaUrl || (await this.sceneData.loadMediaUrl({ priority }));
           if (gen !== this.loadGen) return;
           this.resolvedMediaUrl = mediaUrl;
-          await this.loadImageTexture(mediaUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight, isMobile);
+          await this.loadImageTexture(mediaUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight, isMobile, priority);
         }
       } catch (err) {
         if (gen !== this.loadGen) return;
@@ -416,12 +417,19 @@ export class MemoryPortal {
     }
   }
 
-  loadImageTexture(url, camera, focusDistance, maxAnisotropy, gen, viewportHeight = window.innerHeight, isMobile = false) {
+  loadImageTexture(url, camera, focusDistance, maxAnisotropy, gen, viewportHeight, isMobile, priority) {
     return new Promise((resolve) => {
       const img = new Image();
       img.decoding = 'async';
+      img.fetchPriority = priority;
+      this.cancelImageLoad = () => {
+        img.onload = img.onerror = null;
+        img.removeAttribute('src');
+        resolve();
+      };
 
       img.onload = async () => {
+        this.cancelImageLoad = null;
         // Decode off the main-thread paint path to keep 60fps scroll smooth on mobile
         if (typeof img.decode === 'function') {
           try {
@@ -461,6 +469,7 @@ export class MemoryPortal {
       };
 
       img.onerror = () => {
+        this.cancelImageLoad = null;
         if (gen !== this.loadGen) {
           resolve();
           return;
@@ -557,6 +566,8 @@ export class MemoryPortal {
    */
   releaseGpuTexture() {
     this.loadGen++;
+    this.cancelImageLoad?.();
+    this.cancelImageLoad = null;
     this.loadPromise = null;
     if (this.texture) {
       this.texture.dispose();

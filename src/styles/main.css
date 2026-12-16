@@ -396,6 +396,7 @@ body.locked {
 
 .video-codec-notice {
   position: absolute;
+  z-index: 2;
   inset: 0;
   display: none;
   flex-direction: column;
@@ -454,6 +455,7 @@ body.locked {
 
 .video-tap-indicator {
   position: absolute;
+  z-index: 2;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%) scale(0.85);
@@ -564,6 +566,8 @@ body.locked {
 
 .video-progress-track {
   position: absolute;
+  z-index: 2;
+  pointer-events: none;
   left: 0;
   right: 0;
   bottom: 0;
