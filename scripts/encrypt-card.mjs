@@ -125,11 +125,11 @@ export async function runEncryptPipeline({
   outputDir = 'public/encrypted',
   passphrase,
   iterations = DEFAULT_PBKDF2_ITERATIONS,
-  maxImageKb = 190,
+  maxImageKb = 185,
   maxImageDim = 1600,
   imageFormat = 'webp',
-  maxVideoMb = 2.5,
-  maxVideoDim = 960,
+  maxVideoMb = 1.5,
+  maxVideoDim = 720,
   generateVideoPosters = true,
   allowUnignored = false,
   logger = console,
@@ -425,8 +425,8 @@ function parseCliArgs(argv) {
     maxImageKb: 185,
     maxImageDim: 1600,
     imageFormat: 'webp',
-    maxVideoMb: 2.5,
-    maxVideoDim: 960,
+    maxVideoMb: 1.5,
+    maxVideoDim: 720,
     passphraseFile: null,
     allowUnignored: false,
   };
@@ -485,8 +485,8 @@ Options:
   --max-image-kb <n>                       Target max optimized photo KB (default: 185)
   --max-image-dim <px>                     Max photo long edge in px (default: 1600)
   --image-format <webp|avif>               Output photo format (default: webp)
-  --max-video-mb <n>                       Target max optimized video MB (default: 8)
-  --max-video-dim <px>                     Max video long edge in px (default: 1280)
+  --max-video-mb <n>                       Target max optimized video MB (default: 1.5)
+  --max-video-dim <px>                     Max video long edge in px (default: 720)
   --passphrase-file <path>                 Read passphrase from a local file (else CARD_PASSPHRASE or hidden prompt)
   -h, --help                               Show this help
 `.trim());

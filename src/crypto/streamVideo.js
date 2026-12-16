@@ -112,34 +112,17 @@ export function attachStreamingVideo(
       }
 
       try {
-        // Pipeline up to 2 chunks ahead with high priority while the user is actively watching
-        // so there is never an RTT gap between 2-second fragments and active playback never stalls.
-        const PIPELINE_DEPTH = 2;
-        const initialReadyIndex = Math.min(totalChunks - 1, scene.hasCachedStreamChunk?.(0) && scene.hasCachedStreamChunk?.(1) ? 0 : 1);
-        const inflight = new Map();
-
-        const kickChunk = (idx) => {
-          if (idx >= totalChunks || inflight.has(idx) || cancelled) return;
-          const p = scene.loadStreamChunk(idx, { priority: 'high' });
-          // Prevent unhandled rejection if cancelled before this pipelined chunk is awaited
-          p.catch(() => {});
-          inflight.set(idx, p);
-        };
-
-        for (let k = 0; k < Math.min(totalChunks, PIPELINE_DEPTH + 1); k++) {
-          kickChunk(k);
-        }
+        // Stream strictly 1 chunk at a time at exclusive 'stream' priority so the next
+        // needed 2-second fragment (~110-130 KB) gets 100% of the mobile pipe with zero
+        // Chromium same-URL Range cache contention. Buffer 2 chunks (4 seconds) before
+        // starting playback (instant if already pre-warmed in RAM).
+        const initialReadyIndex = Math.min(totalChunks - 1, 1);
 
         let firedReady = false;
         for (let i = 0; i < totalChunks; i++) {
           if (cancelled || ms.readyState !== 'open') return;
 
-          kickChunk(i);
-          kickChunk(i + 1);
-          kickChunk(i + 2);
-
-          const chunkBytes = await inflight.get(i);
-          inflight.delete(i);
+          const chunkBytes = await scene.loadStreamChunk(i, { priority: 'stream' });
           if (cancelled || ms.readyState !== 'open' || !chunkBytes) return;
 
           await appendToSourceBuffer(sb, chunkBytes, () => cancelled || ms.readyState !== 'open');
@@ -147,7 +130,7 @@ export function attachStreamingVideo(
 
           if (!firedReady && i >= initialReadyIndex) {
             firedReady = true;
-            diagLog(`MSE #${scene.id} ready (${i + 1} chunks buffered)`);
+            diagLog(`MSE #${scene.id} ready (${i + 1}/${totalChunks} chunks buffered)`);
             if (onChunk0Ready) onChunk0Ready();
           }
         }

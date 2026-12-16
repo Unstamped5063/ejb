@@ -9,8 +9,10 @@ import sharp from 'sharp';
 
 const execFileAsync = promisify(execFile);
 
-const DEFAULT_MAX_DIMENSION = 960;
-const DEFAULT_TARGET_MAX_BYTES = 2.5 * 1024 * 1024; // 2.5 MB ceiling for instant mobile playback
+const DEFAULT_MAX_DIMENSION = 720;
+const DEFAULT_TARGET_MAX_BYTES = 1.5 * 1024 * 1024; // 1.5 MB ceiling (~500 kbps VBV) for stutter-free cellular streaming
+const DEFAULT_VIDEO_MAXRATE_K = 420;
+const DEFAULT_VIDEO_BUFSIZE_K = 840;
 const DEFAULT_POSTER_MAX_DIM = 960;
 
 const HDR_TRANSFERS = new Set(['arib-std-b67', 'smpte2084', 'smpte428']);
@@ -127,7 +129,19 @@ function buildVideoFilter(probe, maxDimension) {
   return `${scaleFilter},format=yuv420p`;
 }
 
-async function transcodeOnce(inputPath, outputPath, probe, { crf, preset = 'slow', maxDimension, keepAudio }) {
+async function transcodeOnce(
+  inputPath,
+  outputPath,
+  probe,
+  {
+    crf,
+    preset = 'slow',
+    maxDimension,
+    keepAudio,
+    maxrateK = DEFAULT_VIDEO_MAXRATE_K,
+    bufsizeK = DEFAULT_VIDEO_BUFSIZE_K,
+  }
+) {
   const { ffmpegPath } = getBinaries();
   const vf = buildVideoFilter(probe, maxDimension);
 
@@ -146,16 +160,17 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, preset = 'slow
   }
 
   // Normalize all phone VFR clips (including Pixel/iPhone 120Hz r_frame_rate VFR)
-  // to strict <=30 fps CFR so mobile hardware H.264 L4.0 decoders never choke or bloat size.
+  // to strict <=30 fps CFR so mobile hardware H.264 decoders never choke or bloat size.
   const targetFps = (probe.avgFps > 30.5 || probe.rFps > 30.5 || probe.avgFps <= 0)
     ? 30
     : Math.min(30, Math.max(24, Math.round(probe.avgFps)));
 
   // Strip ALL container/stream metadata, chapters, timed metadata (e.g. Apple/Pixel GPS, mett streams),
-  // and ffmpeg encoder tags. Produce clean 2-second keyframe-aligned fragmented MP4 (fMP4)
-  // using Main@L4.0 (avc1.4d4028) + AAC-LC (mp4a.40.2) for instant MSE/ManagedMediaSource streaming
-  // AND standard whole-Blob MP4 fallback.
-  const gopFrames = targetFps * 2; // 2-second independent fragments (~180-250 KB each)
+  // and ffmpeg encoder tags. Produce clean 2-second keyframe-aligned VBV-capped fragmented MP4 (fMP4)
+  // using Main@L3.1 (<=1280px) or Main@L4.0 + AAC-LC (mp4a.40.2) for stutter-free MSE/ManagedMediaSource
+  // streaming even over ~80 KB/s cellular links, plus standard whole-Blob MP4 fallback.
+  const gopFrames = targetFps * 2; // 2-second independent fragments (~100-130 KB each)
+  const h264Level = maxDimension <= 1280 ? '3.1' : '4.0';
   args.push(
     '-map_metadata', '-1',
     '-map_chapters', '-1',
@@ -171,8 +186,10 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, preset = 'slow
     '-c:v', 'libx264',
     '-preset', preset,
     '-crf', String(crf),
+    '-maxrate', `${maxrateK}k`,
+    '-bufsize', `${bufsizeK}k`,
     '-profile:v', 'main',
-    '-level:v', '4.0',
+    '-level:v', h264Level,
     '-pix_fmt', 'yuv420p',
     '-colorspace', 'bt709',
     '-color_primaries', 'bt709',
@@ -182,7 +199,7 @@ async function transcodeOnce(inputPath, outputPath, probe, { crf, preset = 'slow
   );
 
   if (keepAudio && probe.hasAudio) {
-    args.push('-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '48000');
+    args.push('-c:a', 'aac', '-b:a', '64k', '-ac', '2', '-ar', '48000');
   }
 
   args.push(outputPath);
@@ -317,9 +334,9 @@ export async function optimizeVideoFile(filePath, {
   try {
     const outPath = path.join(tempDir, 'out.mp4');
     const attempts = [
-      { crf: 28, preset: 'slow', maxDimension },
-      { crf: 30, preset: 'slow', maxDimension },
-      { crf: 32, preset: 'medium', maxDimension: Math.min(maxDimension, 854) },
+      { crf: 28, preset: 'slow', maxDimension, maxrateK: DEFAULT_VIDEO_MAXRATE_K, bufsizeK: DEFAULT_VIDEO_BUFSIZE_K },
+      { crf: 30, preset: 'slow', maxDimension, maxrateK: 360, bufsizeK: 720 },
+      { crf: 32, preset: 'medium', maxDimension: Math.min(maxDimension, 640), maxrateK: 300, bufsizeK: 600 },
     ];
 
     let chosenAttempt = attempts[0];
@@ -331,6 +348,8 @@ export async function optimizeVideoFile(filePath, {
         crf: attempt.crf,
         preset: attempt.preset,
         maxDimension: attempt.maxDimension,
+        maxrateK: attempt.maxrateK,
+        bufsizeK: attempt.bufsizeK,
         keepAudio,
       });
       outStat = await fs.stat(outPath);
@@ -354,9 +373,10 @@ export async function optimizeVideoFile(filePath, {
 
     const videoBuffer = await fs.readFile(outPath);
     const streamChunks = splitFmp4StreamChunks(videoBuffer);
+    const avcCodec = chosenAttempt.maxDimension <= 1280 ? 'avc1.4d401f' : 'avc1.4d4028';
     const mimeCodec = outProbe.hasAudio
-      ? 'video/mp4; codecs="avc1.4d4028, mp4a.40.2"'
-      : 'video/mp4; codecs="avc1.4d4028"';
+      ? `video/mp4; codecs="${avcCodec}, mp4a.40.2"`
+      : `video/mp4; codecs="${avcCodec}"`;
     const poster = generatePoster
       ? await extractPosterWebp(outPath, outProbe.duration)
       : null;

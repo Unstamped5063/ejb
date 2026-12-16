@@ -4,7 +4,7 @@
  * Logs ONLY opaque build/network/crypto/video telemetry (never passphrases or story text).
  */
 
-export const BUILD_TAG = 'diag-r7';
+export const BUILD_TAG = 'diag-r8';
 
 let enabled = false;
 let logEl = null;

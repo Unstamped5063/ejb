@@ -258,8 +258,8 @@ export class JourneyEngine {
     const maxGpuDist = this.isMobile ? 2 : 4;
 
     // 1. Abort unfinished in-flight video downloads the user scrolled past (or far away when
-    //    the newly active scene still needs its photo) so visible photos are never starved.
-    const activeNeedsPhoto = !this.portals[centerIndex]?.texture;
+    //    the newly active scene still needs to download its photo from the network).
+    const activeNeedsPhoto = !this.portals[centerIndex]?.resolvedMediaUrl;
     for (let i = 0; i < this.portals.length; i++) {
       const dist = Math.abs(i - centerIndex);
       if (this.portals[i].sceneData.mediaType === 'video') {
@@ -274,12 +274,19 @@ export class JourneyEngine {
       }
     }
 
-    // 2. Load lightweight photos & video posters first (high priority)
+    // 2. Load visible/neighbor photos & video posters with disciplined priority:
+    //    when actively on a video scene, demote off-screen neighbor photos to 'low'
+    //    so active video chunks get 100% exclusive bandwidth.
+    const activeIsVideo = this.portals[centerIndex]?.sceneData?.mediaType === 'video';
     for (const offset of loadOffsets) {
       const idx = centerIndex + offset;
       if (idx >= 0 && idx < this.portals.length) {
+        const priority = activeIsVideo
+          ? (offset === 0 ? 'high' : 'low')
+          : (Math.abs(offset) <= 1 ? 'high' : 'low');
         this.portals[idx].ensureLoaded(this.camera, FOCUS_DIST, maxAnisotropy, this.viewportH, {
           isMobile: this.isMobile,
+          priority,
         });
       }
     }

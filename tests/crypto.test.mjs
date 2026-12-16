@@ -541,3 +541,106 @@ test('encryptChunkedAsset + MediaVault.getStreamChunkBytes decrypts individual c
   assert.equal(vault.hasCachedStreamChunk(videoId, 0), false);
   assert.equal(dec0.every((b) => b === 0), true, 'Plaintext stream chunk must be zeroed on dispose');
 });
+
+test('MediaVault global scheduler caps photo concurrency at 2, prioritizes stream chunks with no-store, and handles queued aborts', async () => {
+  const session = await createEncryptionSession(PASSPHRASE);
+  const storyEnc = await encryptManifest({ version: 1, scenes: [] }, session);
+  const photoIds = Array.from({ length: 5 }, () => generateOpaqueAssetId());
+  const videoId = generateOpaqueAssetId();
+
+  const files = new Map();
+  files.set('/encrypted/story.enc', storyEnc);
+  for (let i = 0; i < photoIds.length; i++) {
+    files.set(`/encrypted/${photoIds[i]}.enc`, await encryptAsset(new Uint8Array([i, 1, 2, 3]), session, photoIds[i]));
+  }
+  const { buffer: vidFile, chunks: vidChunks } = await encryptChunkedAsset(
+    [new Uint8Array([10, 11, 12]), new Uint8Array([20, 21, 22])],
+    session,
+    videoId
+  );
+  files.set(`/encrypted/${videoId}.enc`, vidFile);
+
+  let inFlightNow = 0;
+  let maxConcurrentPhotos = 0;
+  const startedOrder = [];
+  const pendingResolvers = [];
+
+  const mockFetch = async (url, init) => {
+    if (url.endsWith('story.enc')) {
+      return { ok: true, status: 200, async arrayBuffer() { return storyEnc.slice().buffer; } };
+    }
+    inFlightNow++;
+    if (!url.includes(videoId)) {
+      maxConcurrentPhotos = Math.max(maxConcurrentPhotos, inFlightNow);
+    } else {
+      assert.equal(init.cache, 'no-store', 'Stream Range fetches must bypass Chromium disk cache lock');
+    }
+    startedOrder.push(url);
+
+    return new Promise((resolve, reject) => {
+      const finish = () => {
+        inFlightNow--;
+        const bytes = files.get(url);
+        if (init?.headers?.Range) {
+          const m = init.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
+          const slice = bytes.subarray(Number(m[1]), Number(m[2]) + 1);
+          resolve({
+            ok: true,
+            status: 206,
+            headers: { get: (k) => (k.toLowerCase() === 'content-range' ? `bytes ${m[1]}-${m[2]}/${bytes.byteLength}` : null) },
+            async arrayBuffer() { return slice.slice().buffer; },
+          });
+        } else {
+          resolve({
+            ok: true,
+            status: 200,
+            async arrayBuffer() { return bytes.slice().buffer; },
+          });
+        }
+      };
+      init.signal.addEventListener('abort', () => {
+        inFlightNow--;
+        reject(new Error('aborted'));
+      }, { once: true });
+      pendingResolvers.push(finish);
+    });
+  };
+
+  const vault = new MediaVault({
+    basePath: '/encrypted',
+    fetchImpl: mockFetch,
+    urlApi: createTrackedUrlApi(),
+    registerUnloadHooks: false,
+  });
+  await vault.unlock(PASSPHRASE);
+
+  // Fire 5 high-priority photo loads simultaneously (simulating a 2D Calm mount)
+  const pLoads = photoIds.map((id) => vault.getAssetBlobUrl(id, 'image/webp', { priority: 'high' }));
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Strictly capped at 2 concurrent fetches on the wire (never a 5- or 11-request storm!)
+  assert.equal(pendingResolvers.length, 2);
+  assert.equal(maxConcurrentPhotos, 2);
+
+  // Queue an active video stream chunk AND abort photo #4 while it is queued
+  const streamPromise = vault.getStreamChunkBytes(videoId, 0, vidChunks[0], { priority: 'stream' });
+  vault.abortInFlightAsset(photoIds[4]);
+  await assert.rejects(() => pLoads[4], (err) => err instanceof DecryptionError && err.code === 'ABORTED');
+
+  // Complete the first in-flight photo -> the queued 'stream' chunk MUST preempt photos #2 & #3!
+  pendingResolvers.shift()();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(startedOrder[2], `/encrypted/${videoId}.enc`, 'Stream chunk must preempt queued photos');
+
+  // Drain all remaining resolvers
+  while (pendingResolvers.length > 0) {
+    pendingResolvers.shift()();
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  const decChunk = await streamPromise;
+  assert.deepEqual(decChunk, new Uint8Array([10, 11, 12]));
+  await Promise.all(pLoads.slice(0, 4));
+  vault.dispose();
+});
+

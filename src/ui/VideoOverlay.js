@@ -76,8 +76,8 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
   let bindGen = 0;
 
   let lastTransform = '';
-  let lastW = '';
-  let lastH = '';
+  let lastWNum = -1;
+  let lastHNum = -1;
   let lastOpacity = '';
   let lastPointerEvents = '';
   let lastCompact = false;
@@ -209,6 +209,13 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     showPlayPrompt(false);
     frame.classList.remove('is-loading-blob');
     decryptingPill.classList.remove('is-visible');
+  });
+
+  video.addEventListener('waiting', () => {
+    if (currentMode === 'video' && isOverlayVisible) {
+      const bufEnd = video.buffered.length > 0 ? video.buffered.end(video.buffered.length - 1).toFixed(1) : '0';
+      diagLog(`VID #${currentSceneId} waiting t=${video.currentTime.toFixed(1)} buf=${bufEnd}`);
+    }
   });
 
   video.addEventListener('error', () => {
@@ -498,10 +505,10 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       video.poster = activePortal.resolvedMediaUrl;
     }
 
-    // Lock frame pixel-perfect onto projected 3D portal bounds via GPU-composited transform
+    // Lock frame pixel-perfect onto projected 3D portal bounds via GPU-composited transform.
+    // Ignore sub-pixel (<0.8px) ambient-breath width/height jitter so Android MediaCodec
+    // does not re-layout or resize the hardware video surface during playback.
     const nextTransform = `translate3d(${activeBounds.left.toFixed(1)}px, ${activeBounds.top.toFixed(1)}px, 0)`;
-    const nextW = `${activeBounds.width.toFixed(1)}px`;
-    const nextH = `${activeBounds.height.toFixed(1)}px`;
     const nextOpacity = alpha.toFixed(3);
     const nextPe = alpha > 0.5 ? 'auto' : 'none';
     const nextCompact = activeBounds.width < 205;
@@ -510,13 +517,13 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       lastTransform = nextTransform;
       frame.style.transform = nextTransform;
     }
-    if (nextW !== lastW) {
-      lastW = nextW;
-      frame.style.width = nextW;
+    if (lastWNum < 0 || Math.abs(activeBounds.width - lastWNum) >= 0.8) {
+      lastWNum = activeBounds.width;
+      frame.style.width = `${activeBounds.width.toFixed(1)}px`;
     }
-    if (nextH !== lastH) {
-      lastH = nextH;
-      frame.style.height = nextH;
+    if (lastHNum < 0 || Math.abs(activeBounds.height - lastHNum) >= 0.8) {
+      lastHNum = activeBounds.height;
+      frame.style.height = `${activeBounds.height.toFixed(1)}px`;
     }
     if (nextOpacity !== lastOpacity) {
       lastOpacity = nextOpacity;

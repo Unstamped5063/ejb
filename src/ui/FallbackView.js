@@ -132,7 +132,7 @@ export function createFallbackView({
     });
   }
 
-  async function loadEntryMedia(item) {
+  async function loadEntryMedia(item, { priority = 'high' } = {}) {
     if (destroyed || item.state === 'loading' || item.state === 'loaded') return;
     item.state = 'loading';
     const gen = ++item.gen;
@@ -141,39 +141,52 @@ export function createFallbackView({
     try {
       if (item.scene.mediaType === 'video') {
         if (item.scene.hasPoster && item.scene.loadPosterUrl) {
-          const posterUrl = await item.scene.loadPosterUrl();
+          const posterUrl = await item.scene.loadPosterUrl({ priority });
           if (destroyed || gen !== item.gen) return;
           if (posterUrl) {
             item.mediaEl.poster = posterUrl;
             item.mediaWrap.classList.add('is-ready');
           }
         }
+        let streamed = false;
         if (item.scene.stream && canUseStreamingMse(item.scene.stream.mimeCodec)) {
-          const leadCached = Boolean(item.scene.hasCachedStreamChunk?.(0));
+          const leadCached = Boolean(
+            item.scene.hasCachedStreamChunk?.(0) &&
+            (item.scene.stream.chunks.length < 2 || item.scene.hasCachedStreamChunk?.(1))
+          );
           if (!leadCached && item.decryptingPill) {
             const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
             if (lbl) lbl.textContent = 'Loading video…';
             item.decryptingPill.classList.add('is-visible');
           }
-          await new Promise((resolve, reject) => {
-            item.streamHandle = attachStreamingVideo(item.mediaEl, item.scene, {
-              onChunk0Ready() {
-                resolve();
-              },
-              onError(err) {
-                reject(err);
-              },
+          try {
+            await new Promise((resolve, reject) => {
+              item.streamHandle = attachStreamingVideo(item.mediaEl, item.scene, {
+                onChunk0Ready() {
+                  resolve();
+                },
+                onError(err) {
+                  reject(err);
+                },
+              });
             });
-          });
+            streamed = true;
+          } catch {
+            if (item.streamHandle) {
+              item.streamHandle.cancel();
+              item.streamHandle = null;
+            }
+          }
           if (destroyed || gen !== item.gen) return;
-        } else {
+        }
+        if (!streamed) {
           if (item.decryptingPill) {
             const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
             if (lbl) lbl.textContent = 'Loading video…';
             item.decryptingPill.classList.add('is-visible');
           }
           const videoUrl = await item.scene.loadMediaUrl({
-            priority: 'high',
+            priority: 'stream',
             onProgress(p) {
               if (destroyed || gen !== item.gen || !item.decryptingPill) return;
               const lbl = item.decryptingPill.querySelector('.video-decrypting-label');
@@ -190,7 +203,7 @@ export function createFallbackView({
           item.mediaEl.load();
         }
       } else {
-        const imgUrl = await item.scene.loadMediaUrl();
+        const imgUrl = await item.scene.loadMediaUrl({ priority });
         if (destroyed || gen !== item.gen) return;
         item.mediaEl.src = imgUrl;
       }
@@ -248,8 +261,8 @@ export function createFallbackView({
   function syncProgressiveWindow(centerIndex) {
     for (let i = 0; i < entries.length; i++) {
       const dist = Math.abs(i - centerIndex);
-      if (dist <= 2) {
-        loadEntryMedia(entries[i]);
+      if (dist <= 1) {
+        loadEntryMedia(entries[i], { priority: dist === 0 ? 'high' : 'low' });
       } else if (dist > 6) {
         releaseEntryMedia(entries[i]);
       }
@@ -263,12 +276,12 @@ export function createFallbackView({
         if (!entry.isIntersecting) continue;
         const idx = Number(entry.target.dataset.sceneIndex);
         if (Number.isInteger(idx) && entries[idx]) {
-          loadEntryMedia(entries[idx]);
+          loadEntryMedia(entries[idx], { priority: 'high' });
           syncProgressiveWindow(idx);
         }
       }
     },
-    { rootMargin: '900px 0px 1100px 0px', threshold: 0.01 }
+    { rootMargin: '280px 0px 380px 0px', threshold: 0.01 }
   );
 
   const playObserver = new IntersectionObserver(
@@ -452,30 +465,39 @@ export function createFallbackView({
   const startIndex = Math.max(0, Math.min(Math.max(0, entries.length - 1), initialSceneIndex));
   if (entries.length > 0) {
     syncProgressiveWindow(startIndex);
-    // Quietly pre-decrypt upcoming photos and videos into MediaVault RAM when high-priority photos are idle
+    // Quietly pre-decrypt upcoming photos and ALL streaming video chunks in reading order
+    // (1 at a time via MediaVault's global scheduler, always yielding to visible/streaming loads).
     setTimeout(async () => {
-      for (let i = startIndex; i < entries.length && !destroyed; i++) {
-        const sc = entries[i].scene;
+      const order = [];
+      for (let i = startIndex; i < entries.length; i++) order.push(i);
+      for (let i = startIndex - 1; i >= 0; i--) order.push(i);
+
+      for (const idx of order) {
+        if (destroyed) break;
+        const sc = entries[idx].scene;
         try {
           if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
           if (destroyed) break;
           if (sc.mediaType === 'video' && sc.hasPoster && sc.loadPosterUrl) {
             await sc.loadPosterUrl({ priority: 'low' });
+          } else if (sc.mediaType !== 'video') {
+            await sc.loadMediaUrl({ priority: 'low' });
           }
-          if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
-          if (!destroyed) {
-            if (sc.mediaType === 'video' && sc.stream && sc.loadStreamChunk) {
-              await sc.loadStreamChunk(0, { priority: 'low' });
-            } else if (sc.mediaType !== 'video') {
-              await sc.loadMediaUrl({ priority: 'low' });
+          if (sc.mediaType === 'video' && sc.stream && sc.loadStreamChunk) {
+            for (let c = 0; c < sc.stream.chunks.length && !destroyed; c++) {
+              if (sc.hasCachedStreamChunk?.(c)) continue;
+              if (sc.waitForHighPriorityIdle) await sc.waitForHighPriorityIdle();
+              if (destroyed) break;
+              await sc.loadStreamChunk(c, { priority: 'low' });
+              await new Promise((r) => setTimeout(r, 60));
             }
           }
         } catch {
           // Retry lazily when scrolled into view
         }
-        await new Promise((r) => setTimeout(r, 90));
+        await new Promise((r) => setTimeout(r, 60));
       }
-    }, 500);
+    }, 450);
   }
 
   const footer = document.createElement('footer');
@@ -517,7 +539,9 @@ export function createFallbackView({
       preloadObserver.disconnect();
       playObserver.disconnect();
       for (const item of entries) {
-        releaseEntryMedia(item, { revokeVault: true });
+        // Keep decrypted blobs & stream chunks warm in MediaVault RAM across 2D <-> 3D toggles;
+        // full vault wipe & Blob revocation happens on pagehide/beforeunload.
+        releaseEntryMedia(item, { revokeVault: false });
       }
       root.remove();
     },

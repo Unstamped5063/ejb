@@ -259,7 +259,7 @@ export class MemoryPortal {
     focusDistance,
     maxAnisotropy = 4,
     viewportHeight = window.innerHeight,
-    { isMobile = false } = {}
+    { isMobile = false, priority = 'high' } = {}
   ) {
     if (this.loadState === 'loaded' || this.loadState === 'fallback') {
       return Promise.resolve();
@@ -274,7 +274,7 @@ export class MemoryPortal {
       try {
         if (this.sceneData.mediaType === 'video') {
           if (this.sceneData.hasPoster && this.sceneData.loadPosterUrl) {
-            const posterUrl = this.resolvedMediaUrl || (await this.sceneData.loadPosterUrl());
+            const posterUrl = this.resolvedMediaUrl || (await this.sceneData.loadPosterUrl({ priority }));
             if (gen !== this.loadGen) return;
             if (posterUrl) {
               this.resolvedMediaUrl = posterUrl;
@@ -282,13 +282,13 @@ export class MemoryPortal {
               return;
             }
           }
-          const videoUrl = await this.ensureVideoLoaded();
+          const videoUrl = await this.ensureVideoLoaded({ priority });
           if (gen !== this.loadGen) return;
           if (videoUrl) {
             await this.captureVideoPoster(videoUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight);
           }
         } else {
-          const mediaUrl = this.resolvedMediaUrl || (await this.sceneData.loadMediaUrl());
+          const mediaUrl = this.resolvedMediaUrl || (await this.sceneData.loadMediaUrl({ priority }));
           if (gen !== this.loadGen) return;
           this.resolvedMediaUrl = mediaUrl;
           await this.loadImageTexture(mediaUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight, isMobile);
@@ -623,7 +623,10 @@ export class MemoryPortal {
   }
 
   dispose() {
-    this.releaseTexture();
+    // Free GPU resources only; keep decrypted Blob URLs & stream chunks warm in MediaVault RAM
+    // so toggling 3D <-> 2D Calm is instant with zero re-downloads. Full vault wipe happens on pagehide.
+    this.abortInFlightVideo();
+    this.releaseGpuTexture();
     this.planeGeo.dispose();
     this.planeMat.dispose();
     this.auraGeo.dispose();

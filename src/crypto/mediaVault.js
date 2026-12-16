@@ -16,6 +16,12 @@ const MAX_FETCH_ATTEMPTS = 2;
 const VIDEO_RANGE_CHUNK_BYTES = 256 * 1024; // 256 KB chunks avoid HTTP/2 HoL blocking & carrier throttling
 const VIDEO_RANGE_CONCURRENCY = 2;
 
+function priorityRank(priority) {
+  if (priority === 'stream') return 0;
+  if (priority === 'high') return 1;
+  return 2;
+}
+
 function parseContentRange(header) {
   if (typeof header !== 'string') return null;
   const m = header.match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i);
@@ -61,6 +67,10 @@ export class MediaVault {
   #lastProgress = new Map();
   #activeHighPriorityCount = 0;
   #highPriorityIdleWaiters = [];
+  #activeNetFetches = 0;
+  #activeNetByRank = [0, 0, 0];
+  #netQueue = [];
+  #queuedByKey = new Map();
   #basePath;
   #fetch;
   #urlApi;
@@ -186,6 +196,135 @@ export class MediaVault {
     });
   }
 
+  #trackPriority(priority) {
+    if (priority !== 'high' && priority !== 'stream') {
+      return () => {};
+    }
+    this.#activeHighPriorityCount++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.#activeHighPriorityCount = Math.max(0, this.#activeHighPriorityCount - 1);
+      if (this.#activeHighPriorityCount === 0 && this.#highPriorityIdleWaiters.length > 0) {
+        const waiters = this.#highPriorityIdleWaiters.splice(0);
+        for (const w of waiters) w();
+      }
+    };
+  }
+
+  #canStartRank(rank) {
+    let hasQueuedStream = false;
+    let hasQueuedHigh = false;
+    for (const q of this.#netQueue) {
+      if (q.rank === 0) hasQueuedStream = true;
+      else if (q.rank === 1) hasQueuedHigh = true;
+    }
+    if (rank === 0) {
+      // Active video streaming chunk: max 1 on the wire at a time so the needed next
+      // chunk gets 100% of the pipe without Chromium same-URL Range contention.
+      return this.#activeNetByRank[0] === 0 && this.#activeNetFetches < 2;
+    }
+    if (rank === 1) {
+      // Visible photos / active video poster: max 2 concurrent, never competes with active/queued video stream.
+      return this.#activeNetByRank[0] === 0 && !hasQueuedStream && this.#activeNetFetches < 2;
+    }
+    // Background reading-order prefetch: strictly 1 at a time when wire is completely idle.
+    return this.#activeNetFetches === 0 && !hasQueuedStream && !hasQueuedHigh;
+  }
+
+  #makeSlotReleaser(grantedRank) {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.#activeNetFetches = Math.max(0, this.#activeNetFetches - 1);
+      this.#activeNetByRank[grantedRank] = Math.max(0, this.#activeNetByRank[grantedRank] - 1);
+      this.#pumpNetQueue();
+    };
+  }
+
+  #pumpNetQueue() {
+    while (this.#netQueue.length > 0) {
+      // Pick the highest-priority (lowest rank) queued request, preserving FIFO within each rank
+      let bestIdx = -1;
+      for (let i = 0; i < this.#netQueue.length; i++) {
+        const candidate = this.#netQueue[i];
+        if (bestIdx === -1 || candidate.rank < this.#netQueue[bestIdx].rank) {
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1) break;
+      const next = this.#netQueue[bestIdx];
+      if (!this.#canStartRank(next.rank)) break;
+
+      this.#netQueue.splice(bestIdx, 1);
+      if (next.queueKey && this.#queuedByKey.get(next.queueKey) === next) {
+        this.#queuedByKey.delete(next.queueKey);
+      }
+      next.signal.removeEventListener('abort', next.onAbort);
+      if (next.signal.aborted) {
+        next.reject(new DecryptionError('Media load cancelled.', 'ABORTED'));
+        continue;
+      }
+
+      const grantedRank = next.rank;
+      this.#activeNetFetches++;
+      this.#activeNetByRank[grantedRank]++;
+      next.resolve(this.#makeSlotReleaser(grantedRank));
+    }
+  }
+
+  #promoteQueued(queueKey, priority) {
+    const entry = this.#queuedByKey.get(queueKey);
+    if (!entry) return;
+    const nextRank = priorityRank(priority);
+    if (nextRank < entry.rank) {
+      entry.rank = nextRank;
+      this.#pumpNetQueue();
+    }
+  }
+
+  #acquireNetSlot(priority, signal, queueKey) {
+    if (signal.aborted) {
+      return Promise.reject(new DecryptionError('Media load cancelled.', 'ABORTED'));
+    }
+    const rank = priorityRank(priority);
+    if (this.#netQueue.length === 0 && this.#canStartRank(rank)) {
+      this.#activeNetFetches++;
+      this.#activeNetByRank[rank]++;
+      return Promise.resolve(this.#makeSlotReleaser(rank));
+    }
+
+    return new Promise((resolve, reject) => {
+      const entry = {
+        rank,
+        signal,
+        queueKey,
+        resolve,
+        reject,
+        onAbort: null,
+      };
+      entry.onAbort = () => {
+        const idx = this.#netQueue.indexOf(entry);
+        if (idx !== -1) {
+          this.#netQueue.splice(idx, 1);
+        }
+        if (queueKey && this.#queuedByKey.get(queueKey) === entry) {
+          this.#queuedByKey.delete(queueKey);
+        }
+        reject(new DecryptionError('Media load cancelled.', 'ABORTED'));
+        this.#pumpNetQueue();
+      };
+      signal.addEventListener('abort', entry.onAbort, { once: true });
+      this.#netQueue.push(entry);
+      if (queueKey) {
+        this.#queuedByKey.set(queueKey, entry);
+      }
+      this.#pumpNetQueue();
+    });
+  }
+
   #notifyProgress(assetId, progress) {
     this.#lastProgress.set(assetId, progress);
     const set = this.#progressListeners.get(assetId);
@@ -199,10 +338,18 @@ export class MediaVault {
     }
   }
 
-  async #fetchOneRequest(url, externalSignal, { headers, cache, shortId, label }) {
+  async #fetchOneRequest(url, externalSignal, { headers, cache, shortId, label, priority = 'high', queueKey = null }) {
     let lastErr = null;
     for (let attempt = 1; attempt <= MAX_FETCH_ATTEMPTS; attempt++) {
       if (externalSignal.aborted) {
+        throw new DecryptionError('Media load cancelled.', 'ABORTED');
+      }
+
+      // Wait politely in global priority scheduler BEFORE arming the stall timer
+      // so queued requests never starve the pipe or falsely hit FETCH_TIMEOUT.
+      const releaseSlot = await this.#acquireNetSlot(priority, externalSignal, queueKey);
+      if (externalSignal.aborted) {
+        releaseSlot();
         throw new DecryptionError('Media load cancelled.', 'ABORTED');
       }
 
@@ -285,11 +432,14 @@ export class MediaVault {
             : new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
         diagLog(`ERR-GET ${shortId} ${lastErr.code} (${label}) try=${attempt}`);
         if (attempt < MAX_FETCH_ATTEMPTS) {
+          releaseSlot();
           await new Promise((r) => setTimeout(r, 300));
+          continue;
         }
       } finally {
         clearTimeout(stallTimer);
         externalSignal.removeEventListener('abort', onExternalAbort);
+        releaseSlot();
       }
     }
     throw lastErr || new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
@@ -298,11 +448,11 @@ export class MediaVault {
   /**
    * Downloads encrypted video blobs in 256 KB resumable HTTP Range chunks so:
    *  - Visible photos can immediately cut in between chunks (zero HTTP/2 head-of-line blocking)
-   *  - Mobile carriers / TCP cwnd keep fast 250-350 KB/s small-request speed
+   *  - Mobile carriers / TCP cwnd keep fast small-request speed
    *  - Aborted or retried downloads preserve already-fetched chunks
    * Gracefully falls back to full 200 OK response when server does not serve 206 Partial Content.
    */
-  async #fetchVideoChunked(url, externalSignal, assetId, shortId, mimeType) {
+  async #fetchVideoChunked(url, externalSignal, assetId, shortId, mimeType, priority) {
     const tStart = performance.now();
     let partial = this.#partialAssets.get(assetId);
 
@@ -310,9 +460,11 @@ export class MediaVault {
       this.#notifyProgress(assetId, { phase: 'fetch', loaded: 0, total: 0, ratio: 0 });
       const { response, bytes } = await this.#fetchOneRequest(url, externalSignal, {
         headers: { Range: `bytes=0-${VIDEO_RANGE_CHUNK_BYTES - 1}` },
-        cache: 'default',
+        cache: 'no-store',
         shortId,
         label: 'c0',
+        priority,
+        queueKey: `asset:${assetId}`,
       });
 
       const contentRange = response.status === 206
@@ -379,9 +531,10 @@ export class MediaVault {
         const end = Math.min(partial.totalSize - 1, start + VIDEO_RANGE_CHUNK_BYTES - 1);
         const { response, bytes } = await this.#fetchOneRequest(url, externalSignal, {
           headers: { Range: `bytes=${start}-${end}` },
-          cache: 'default',
+          cache: 'no-store',
           shortId,
           label: `c${Math.floor(start / VIDEO_RANGE_CHUNK_BYTES)}`,
+          priority,
         });
 
         const nextEtag = response.headers?.get?.('etag') || null;
@@ -419,7 +572,7 @@ export class MediaVault {
     }
     if (etagMismatch) {
       this.#partialAssets.delete(assetId);
-      return this.#fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType);
+      return this.#fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType, priority);
     }
 
     const result = partial.buffer;
@@ -428,9 +581,9 @@ export class MediaVault {
     return result;
   }
 
-  async #fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType) {
+  async #fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType, priority) {
     if (mimeType.startsWith('video/')) {
-      return this.#fetchVideoChunked(url, externalSignal, assetId, shortId, mimeType);
+      return this.#fetchVideoChunked(url, externalSignal, assetId, shortId, mimeType, priority);
     }
     const tStart = performance.now();
     this.#notifyProgress(assetId, { phase: 'fetch', loaded: 0, total: 0, ratio: 0 });
@@ -438,6 +591,8 @@ export class MediaVault {
       cache: 'default',
       shortId,
       label: mimeType.split('/')[0],
+      priority,
+      queueKey: `asset:${assetId}`,
     });
     this.#notifyProgress(assetId, {
       phase: 'fetch',
@@ -489,20 +644,22 @@ export class MediaVault {
       }
     };
 
+    const queueKey = `asset:${assetId}`;
     const pending = this.#inFlight.get(assetId);
     if (pending) {
-      return pending.finally(cleanupListener);
+      this.#promoteQueued(queueKey, priority);
+      const releasePriority = this.#trackPriority(priority);
+      return pending.finally(() => {
+        releasePriority();
+        cleanupListener();
+      });
     }
 
     const masterKey = this.#masterKey;
     const controller = new AbortController();
     this.#controllers.set(assetId, controller);
     const shortId = assetId.slice(0, 8);
-    const isHigh = priority === 'high';
-
-    if (isHigh) {
-      this.#activeHighPriorityCount++;
-    }
+    const releasePriority = this.#trackPriority(priority);
 
     const promise = (async () => {
       try {
@@ -511,7 +668,8 @@ export class MediaVault {
           controller.signal,
           assetId,
           shortId,
-          mimeType
+          mimeType,
+          priority
         );
         if (controller.signal.aborted || this.#disposed || this.#masterKey !== masterKey) {
           throw new DecryptionError('Media load cancelled.', 'ABORTED');
@@ -549,13 +707,7 @@ export class MediaVault {
         if (this.#inFlight.get(assetId) === promise) {
           this.#inFlight.delete(assetId);
         }
-        if (isHigh) {
-          this.#activeHighPriorityCount = Math.max(0, this.#activeHighPriorityCount - 1);
-          if (this.#activeHighPriorityCount === 0 && this.#highPriorityIdleWaiters.length > 0) {
-            const waiters = this.#highPriorityIdleWaiters.splice(0);
-            for (const w of waiters) w();
-          }
-        }
+        releasePriority();
       }
     })();
 
@@ -569,9 +721,9 @@ export class MediaVault {
 
   /**
    * Fetches & AES-256-GCM decrypts a single independently authenticated fMP4 video chunk
-   * (~180-250 KB) via HTTP 206 Range and caches the decrypted Uint8Array in private RAM.
+   * (~100-130 KB) via HTTP 206 Range and caches the decrypted Uint8Array in private RAM.
    */
-  async getStreamChunkBytes(assetId, chunkIndex, rangePair, { priority = 'high' } = {}) {
+  async getStreamChunkBytes(assetId, chunkIndex, rangePair, { priority = 'stream' } = {}) {
     assertValidAssetId(assetId);
     if (!Array.isArray(rangePair) || rangePair.length !== 2) {
       throw new DecryptionError('Invalid encrypted stream chunk range.', 'INVALID_ENVELOPE');
@@ -590,33 +742,36 @@ export class MediaVault {
     }
 
     const key = `${assetId}:${chunkIndex}`;
+    const queueKey = `seg:${key}`;
     const pending = this.#streamInFlight.get(key);
     if (pending) {
-      return pending;
+      this.#promoteQueued(queueKey, priority);
+      const releasePriority = this.#trackPriority(priority);
+      return pending.finally(releasePriority);
     }
 
     const masterKey = this.#masterKey;
     const controller = new AbortController();
     this.#streamControllers.set(key, controller);
     const shortId = assetId.slice(0, 8);
-    const isHigh = priority === 'high';
-
-    if (isHigh) {
-      this.#activeHighPriorityCount++;
-    }
+    const releasePriority = this.#trackPriority(priority);
 
     const promise = (async () => {
       try {
         const tStart = performance.now();
         const end = offset + byteLength - 1;
+        // Bypass Chromium's sparse-range disk cache (cache: 'no-store') to eliminate same-URL
+        // Range entry locking & stalls; MediaVault caches decrypted chunks in private RAM.
         const { response, bytes } = await this.#fetchOneRequest(
           `${this.#basePath}/${assetId}.enc`,
           controller.signal,
           {
             headers: { Range: `bytes=${offset}-${end}` },
-            cache: 'default',
+            cache: 'no-store',
             shortId,
             label: `s${chunkIndex}`,
+            priority,
+            queueKey,
           }
         );
 
@@ -657,13 +812,7 @@ export class MediaVault {
         if (this.#streamInFlight.get(key) === promise) {
           this.#streamInFlight.delete(key);
         }
-        if (isHigh) {
-          this.#activeHighPriorityCount = Math.max(0, this.#activeHighPriorityCount - 1);
-          if (this.#activeHighPriorityCount === 0 && this.#highPriorityIdleWaiters.length > 0) {
-            const waiters = this.#highPriorityIdleWaiters.splice(0);
-            for (const w of waiters) w();
-          }
-        }
+        releasePriority();
       }
     })();
 
