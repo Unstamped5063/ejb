@@ -3,8 +3,7 @@ import { attachStreamingVideo, canUseStreamingMse } from '../crypto/streamVideo.
 import { createNativeVideoPreload } from './nativeVideoPreload.js';
 
 /**
- * 2D Calm Keepsake mode for prefers-reduced-motion users, devices without WebGL,
- * or anyone toggling "2D Calm" from the top bar.
+ * Default 2D Calm Keepsake view, with an optional switch to the 3D journey.
  *
  * Uses IntersectionObserver to progressively decrypt upcoming encrypted photos
  * and videos ahead of scroll while releasing far-away ephemeral Blob URLs to
@@ -34,8 +33,16 @@ export function createFallbackView({
     btn3d.type = 'button';
     btn3d.className = 'hud-mode-btn fallback-3d-btn';
     btn3d.textContent = '3D Journey';
-    btn3d.addEventListener('click', () => {
-      if (onSwitchTo3D) onSwitchTo3D();
+    btn3d.addEventListener('click', async () => {
+      btn3d.disabled = true;
+      btn3d.textContent = 'Loading 3D…';
+      try {
+        await onSwitchTo3D();
+      } catch {
+        diagLog('3D unavailable');
+        btn3d.textContent = 'Retry 3D';
+        btn3d.disabled = false;
+      }
     });
     topbar.appendChild(btn3d);
   }
@@ -104,7 +111,9 @@ export function createFallbackView({
 
   function playItemVideo(item) {
     const vid = item.mediaEl;
-    if (!vid.src || item.userPaused) return;
+    // A jump can focus a buffered clip before its poster mounts. loadEntryMedia
+    // retries autoplay after mounting so an earlier play cannot pause the new one.
+    if (item.state !== 'loaded' || !vid.src || item.userPaused) return;
     if (item.scene.isNativeMedia && !nativePreload.canAutoplay(vid)) {
       item.decryptingPill.classList.add('is-visible');
       return;
@@ -388,7 +397,13 @@ export function createFallbackView({
       video.dataset.hasAudio = String(Boolean(scene.hasAudio));
       video.className = 'fallback-video';
       applyObjectPosition(video, scene.objectPosition);
-      video.addEventListener('playing', () => item.decryptingPill.classList.remove('is-visible'));
+      video.addEventListener('playing', () => {
+        item.decryptingPill.classList.remove('is-visible');
+        diagLog(`2D #${scene.id} playing ${video.videoWidth}x${video.videoHeight}`);
+      });
+      video.addEventListener('waiting', () => {
+        diagLog(`2D #${scene.id} waiting t=${video.currentTime.toFixed(1)}`);
+      });
       video.addEventListener('loadedmetadata', () => {
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           mediaWrap.style.setProperty('--media-aspect', String(video.videoWidth / video.videoHeight));

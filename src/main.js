@@ -1,27 +1,19 @@
 import './styles/main.css';
 import { createEncryptedDataSource } from './data/encryptedAdapter.js';
-import { JourneyEngine, canCreateWebGL } from './scene/JourneyEngine.js';
 import { createUnlockGate } from './ui/UnlockGate.js';
 import { createStoryHud } from './ui/StoryHud.js';
 import { createMediaOverlay } from './ui/VideoOverlay.js';
 import { createFallbackView } from './ui/FallbackView.js';
 import { initDiagnostics, diagLog } from './utils/diag.js';
 
-function preferCompactMedia() {
-  const net = navigator.connection;
-  if (net?.saveData || /[23]g$/.test(net?.effectiveType) || (net?.downlink > 0 && net.downlink < 2)) {
-    return true;
+function canCreateWebGL() {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    gl?.getExtension('WEBGL_lose_context')?.loseContext();
+    return Boolean(gl);
+  } catch {
+    return false;
   }
-  if (!window.matchMedia('(max-width: 768px), (pointer: coarse)').matches) return false;
-
-  // On phones require headroom for a ~77 KiB/s clip plus photos. Cached
-  // resources don't measure throughput, and a slow manifest suggests high latency.
-  const resources = performance.getEntriesByType('resource');
-  const fastScript = resources.some((r) => r.initiatorType === 'script' &&
-    r.transferSize > 32 * 1024 && r.encodedBodySize >= 240 * r.duration);
-  const fastManifest = resources.some((r) => r.name === `${location.origin}/encrypted/story.enc` &&
-    r.transferSize > 300 && r.duration <= 160);
-  return !(fastScript && fastManifest);
 }
 
 function init() {
@@ -31,11 +23,8 @@ function init() {
   initDiagnostics();
   const dataSource = createEncryptedDataSource({ basePath: '/encrypted' });
   dataSource.prefetchManifest();
-  const webglAvailable = canCreateWebGL();
-  const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  diagLog(`mode=${webglAvailable && !prefersReducedMotion ? '3d' : '2d'} webgl=${webglAvailable}`);
 
-  let activeMode = webglAvailable && !prefersReducedMotion ? '3d' : '2d';
+  let webglAvailable = false;
   let currentManifest = null;
   let currentSceneIndex = 0;
 
@@ -72,8 +61,46 @@ function init() {
     scrollSpacer.style.height = '0px';
   }
 
-  function start3DPreUnlockWorld() {
-    if (engine || !webglAvailable) return;
+  function showCalm() {
+    if (!currentManifest) return;
+    teardownExperience();
+    const { scenes, year } = currentManifest;
+    diagLog(`mode=2d webgl=${webglAvailable}`);
+    fallbackView = createFallbackView({
+      container: app,
+      scenes,
+      headerLabel: scenes[0]?.chapterLabel || `Happy Holidays · ${year || ''}`.trim(),
+      canUse3D: webglAvailable,
+      initialSceneIndex: currentSceneIndex,
+      onActiveSceneChange(idx) {
+        currentSceneIndex = idx;
+      },
+      onSwitchTo3D: showJourney,
+    });
+  }
+
+  async function showJourney() {
+    const view = fallbackView;
+    const { JourneyEngine } = await import('./scene/JourneyEngine.js');
+    if (view !== fallbackView) return;
+
+    // Keep Calm usable until the optional download and renderer setup succeed.
+    engine = new JourneyEngine({
+      canvasContainer: canvasStage,
+      scrollSpacer,
+      isOverlayOpaqueForScene(sceneId) {
+        return Boolean(mediaOverlay && mediaOverlay.isOpaqueOnScene(sceneId));
+      },
+      onContextLostPermanent: showCalm,
+      onFrameState(state) {
+        currentSceneIndex = state.activeIndex;
+        if (hud) hud.update(state);
+        if (mediaOverlay) mediaOverlay.update(state);
+      },
+    });
+    view.destroy();
+    fallbackView = null;
+    diagLog('mode=3d');
 
     mediaOverlay = createMediaOverlay({
       container: app,
@@ -90,97 +117,19 @@ function init() {
       onJumpToScene(index) {
         if (engine) engine.scrollToScene(index);
       },
-      onToggleMode() {
-        if (!currentManifest) return;
-        activeMode = '2d';
-        mountUnlockedExperience(currentManifest, { instant: true });
-      },
+      onToggleMode: showCalm,
     });
 
-    engine = new JourneyEngine({
-      canvasContainer: canvasStage,
-      scrollSpacer,
-      isOverlayOpaqueForScene(sceneId) {
-        return Boolean(mediaOverlay && mediaOverlay.isOpaqueOnScene(sceneId));
-      },
-      onContextLostPermanent() {
-        if (!currentManifest || activeMode !== '3d') return;
-        activeMode = '2d';
-        mountUnlockedExperience(currentManifest, { instant: true });
-      },
-      onFrameState(state) {
-        currentSceneIndex = state.activeIndex;
-        if (hud) hud.update(state);
-        if (mediaOverlay) mediaOverlay.update(state);
-      },
-    });
-  }
-
-  async function mountUnlockedExperience(manifest, { instant = false, preloadFirst = false } = {}) {
-    currentManifest = manifest;
-    if (manifest.title) {
-      document.title = manifest.title;
-    }
-
-    if (activeMode === '3d' && webglAvailable) {
-      const resumeIndex = instant ? currentSceneIndex : 0;
-      if (fallbackView) {
-        fallbackView.destroy();
-        fallbackView = null;
-      }
-      if (!engine) {
-        start3DPreUnlockWorld();
-      }
-      hud.setScenes(manifest.scenes);
-      // Defer background preloading while Scene 0 loads so opening photo gets 100% of mobile 3G/4G pipe
-      engine.loadScenes(manifest.scenes, { preloadWindow: !preloadFirst });
-      if (preloadFirst && manifest.scenes.length > 0) {
-        try {
-          await engine.preloadScene(0);
-        } catch {
-          // Proceed cleanly even if Scene 1 takes longer to decode
-        }
-      }
-      if (mediaOverlay && mediaOverlay.setScenes) {
-        mediaOverlay.setScenes(manifest.scenes);
-      }
-      engine.beginUnlockSwoop({ instant, initialSceneIndex: resumeIndex });
-    } else {
-      const resumeIndex = instant ? currentSceneIndex : 0;
-      teardownExperience();
-      if (preloadFirst && manifest.scenes.length > 0) {
-        try {
-          const first = manifest.scenes[0];
-          const url = await (first.hasPoster && first.loadPosterUrl ? first.loadPosterUrl() : first.loadMediaUrl());
-          if (first.isNativeMedia && (first.mediaType === 'image' || first.hasPoster)) {
-            const opening = new Image();
-            opening.src = url;
-            await opening.decode();
-          }
-        } catch {
-          // Proceed cleanly
-        }
-      }
-      fallbackView = createFallbackView({
-        container: app,
-        scenes: manifest.scenes,
-        headerLabel: manifest.scenes[0]?.chapterLabel || `Happy Holidays · ${manifest.year || ''}`.trim(),
-        canUse3D: webglAvailable,
-        initialSceneIndex: resumeIndex,
-        onActiveSceneChange(idx) {
-          currentSceneIndex = idx;
-        },
-        onSwitchTo3D() {
-          activeMode = '3d';
-          mountUnlockedExperience(currentManifest, { instant: true });
-        },
-      });
-    }
+    const { scenes } = currentManifest;
+    hud.setScenes(scenes);
+    mediaOverlay.setScenes(scenes);
+    engine.loadScenes(scenes, { preloadWindow: false });
+    engine.beginUnlockSwoop({ instant: true, initialSceneIndex: currentSceneIndex });
   }
 
   // Keyboard navigation in 3D mode (Up/Down/Space/PageUp/PageDown)
   window.addEventListener('keydown', (e) => {
-    if (!engine || !engine.unlocked || activeMode !== '3d') return;
+    if (!engine?.unlocked) return;
     if (e.target && ['INPUT', 'TEXTAREA', 'BUTTON'].includes(e.target.tagName)) return;
 
     if (e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === ' ') {
@@ -209,16 +158,12 @@ function init() {
   // Revoke all ephemeral Blob URLs and wipe in-memory key material on leave
   const handleLeave = () => {
     teardownExperience();
+    currentManifest = null;
     dataSource.dispose();
     document.title = 'Winter Wonderland';
   };
   window.addEventListener('pagehide', handleLeave);
   window.addEventListener('beforeunload', handleLeave);
-
-  // Render live quiet 3D winter backdrop right behind the unlock gate
-  if (activeMode === '3d') {
-    start3DPreUnlockWorld();
-  }
 
   document.body.classList.add('locked');
 
@@ -226,11 +171,26 @@ function init() {
     container: app,
     metadata: dataSource.getGateMetadata(),
     async onSubmit(passphrase, { setStatus }) {
-      const compactMedia = import.meta.env.PROD && preferCompactMedia();
-      const manifest = await dataSource.unlock(passphrase, { compactMedia });
-      diagLog(`unlock ${manifest.mediaMode}${manifest.mediaMode === 'native' && compactMedia ? ' compact' : ''}`);
+      const manifest = await dataSource.unlock(passphrase);
+      currentManifest = manifest;
+      if (manifest.title) document.title = manifest.title;
+      diagLog(`unlock ${manifest.mediaMode}${manifest.mediaMode === 'native' ? ' original' : ''}`);
       setStatus('Loading opening memory…');
-      await mountUnlockedExperience(manifest, { instant: false, preloadFirst: true });
+      const first = manifest.scenes[0];
+      if (first) {
+        try {
+          const url = await (first.hasPoster && first.loadPosterUrl ? first.loadPosterUrl() : first.loadMediaUrl());
+          if (first.isNativeMedia && (first.mediaType === 'image' || first.hasPoster)) {
+            const opening = new Image();
+            opening.src = url;
+            await opening.decode();
+          }
+        } catch {
+          // Calm retries the opening image when it comes into view.
+        }
+      }
+      webglAvailable = canCreateWebGL();
+      showCalm();
     },
   });
 }

@@ -22,16 +22,6 @@ function easeInOutCubic(t) {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
-export function canCreateWebGL() {
-  try {
-    const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-    return Boolean(gl);
-  } catch {
-    return false;
-  }
-}
-
 export class JourneyEngine {
   constructor({
     canvasContainer,

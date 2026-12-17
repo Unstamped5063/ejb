@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { mapUnlockError } from '../src/ui/UnlockGate.js';
+import { createFallbackView } from '../src/ui/FallbackView.js';
 import { createNativeVideoPreload } from '../src/ui/nativeVideoPreload.js';
 import { DecryptionError } from '../src/crypto/envelope.js';
 import { createEncryptedDataSource } from '../src/data/encryptedAdapter.js';
@@ -222,6 +223,69 @@ test('Native preloading waits for continuous video data, skips distant clips and
   preload.destroy();
 });
 
+test('Calm keeps a buffered clip playing when focus arrives before the preload observer', async (t) => {
+  const observers = {};
+  const articles = [];
+  let video;
+  function createElement(tag) {
+    const classes = new Set();
+    const el = Object.assign(new EventTarget(), {
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(name) { classes.add(name); },
+        remove(name) { classes.delete(name); },
+        contains(name) { return classes.has(name); },
+        toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
+      },
+      appendChild() {}, remove() {}, setAttribute() {}, removeAttribute() {},
+      hasAttribute(name) { return Boolean(this[name]); },
+      querySelector() { return new EventTarget(); },
+    });
+    if (tag === 'article') articles.push(el);
+    if (tag === 'video') {
+      video = Object.assign(el, {
+        paused: true, networkState: 1, NETWORK_IDLE: 1,
+        async play() { this.paused = false; },
+        pause() { this.paused = true; },
+        load() {},
+      });
+    }
+    return el;
+  }
+
+  globalThis.document = { createElement, body: createElement('body') };
+  globalThis.window = Object.assign(new EventTarget(), { matchMedia: () => ({ matches: true }), scrollTo() {} });
+  globalThis.IntersectionObserver = class {
+    constructor(callback, { rootMargin }) {
+      observers[rootMargin ? 'preload' : 'focus'] = callback;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  t.after(() => {
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.IntersectionObserver;
+  });
+
+  const photo = { mediaType: 'image', isNativeMedia: true, async loadMediaUrl() { return '/photo.webp'; } };
+  const clip = { mediaType: 'video', isNativeMedia: true, mediaUrl: '/clip.mp4', posterUrl: '/poster.webp' };
+  const view = createFallbackView({ container: createElement('div'), scenes: [photo, photo, clip] });
+  try {
+    assert.equal(video.src, clip.mediaUrl);
+    const target = articles[2];
+    const visible = [{ target, isIntersecting: true, intersectionRatio: 1 }];
+    observers.focus(visible);
+    observers.preload(visible);
+    await Promise.resolve();
+    assert.equal(video.paused, false);
+    observers.focus([{ target, isIntersecting: false, intersectionRatio: 0 }]);
+    assert.equal(video.paused, true);
+  } finally {
+    view.destroy();
+  }
+});
+
 test('Production build keeps story and media paths out of the bundle and preserves CSP, pi-backup/ & CNAME', async () => {
   await execFileAsync('npm', ['run', 'build'], { cwd: REPO_ROOT });
 
@@ -308,6 +372,11 @@ test('Production build keeps story and media paths out of the bundle and preserv
 
   // Verify strict CSP & privacy meta tags in dist/index.html
   const html = await fs.readFile(path.join(distDir, 'index.html'), 'utf8');
+  assert.doesNotMatch(
+    html,
+    /(?:src|href)="[^"]*\/(?:three|JourneyEngine)-[^"]+\.js"/,
+    'The default Calm page must not load or preload the optional 3D renderer'
+  );
   assert.match(html, /meta name="robots" content="noindex, nofollow/i);
   assert.match(html, /meta name="referrer" content="no-referrer"/i);
   assert.match(html, /meta http-equiv="Content-Security-Policy"/i);
