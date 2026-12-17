@@ -4,7 +4,6 @@ import { createAtmosphereState, sampleAtmosphere } from './palettes.js';
 import { createSkyDome } from './SkyDome.js';
 import { createSnowParticles } from './SnowParticles.js';
 import { MemoryPortal } from './MemoryPortal.js';
-import { diagLog } from '../utils/diag.js';
 
 const SCENE_STEP_Z = 18.0;
 const FOCUS_DIST = 7.4;
@@ -347,11 +346,7 @@ export class JourneyEngine {
             const p = this.portals[idx];
             if (!p.resolvedMediaUrl && !attemptedMedia.has(idx) && (p.sceneData.mediaType !== 'video' || p.sceneData.hasPoster)) {
               attemptedMedia.add(idx);
-              try {
-                await p.prefetchBlobOnly();
-              } catch (err) {
-                diagLog(`PF-IMG-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
-              }
+              await p.prefetchBlobOnly().catch(() => {});
               didWork = true;
               break;
             }
@@ -369,11 +364,7 @@ export class JourneyEngine {
             const p = this.portals[idx];
             if (!p.resolvedMediaUrl && !attemptedMedia.has(idx) && (p.sceneData.mediaType !== 'video' || p.sceneData.hasPoster)) {
               attemptedMedia.add(idx);
-              try {
-                await p.prefetchBlobOnly();
-              } catch (err) {
-                diagLog(`PF-IMG-ERR #${p.sceneData.id} ${err?.code || err?.message || ''}`);
-              }
+              await p.prefetchBlobOnly().catch(() => {});
               didWork = true;
               break;
             }
@@ -389,8 +380,6 @@ export class JourneyEngine {
                   } catch (err) {
                     if (err?.code === 'ABORTED') {
                       attemptedChunks.delete(cKey);
-                    } else {
-                      diagLog(`PF-VID-ERR #${p.sceneData.id}#${c} ${err?.code || err?.message || ''}`);
                     }
                   }
                   didWork = true;
@@ -412,10 +401,7 @@ export class JourneyEngine {
             }
           }
 
-          if (!didWork) {
-            diagLog('PF-DONE all photos + video chunks warmed');
-            break;
-          }
+          if (!didWork) break;
           await pauseBetween();
         }
       } finally {
@@ -491,12 +477,10 @@ export class JourneyEngine {
     this._onContextLost = (e) => {
       e.preventDefault();
       this.contextLost = true;
-      diagLog('WEBGL context lost');
       clearTimeout(this.contextLostTimer);
       // If mobile OS revokes WebGL permanently, gracefully switch to 2D Calm at current scene
       this.contextLostTimer = setTimeout(() => {
         if (this.contextLost && !this.disposed && this.onContextLostPermanent) {
-          diagLog('WEBGL context lost permanent -> 2D Calm');
           this.onContextLostPermanent();
         }
       }, 1500);
@@ -504,7 +488,6 @@ export class JourneyEngine {
 
     this._onContextRestored = () => {
       this.contextLost = false;
-      diagLog('WEBGL context restored');
       clearTimeout(this.contextLostTimer);
       for (const portal of this.portals) {
         portal.releaseGpuTexture();

@@ -9,7 +9,6 @@
 
 import { decryptAssetBytes, decryptManifestBytes } from './decrypt.js';
 import { DecryptionError, assertValidAssetId } from './envelope.js';
-import { diagLog } from '../utils/diag.js';
 
 const FETCH_STALL_TIMEOUT_MS = 12_000;
 const MAX_FETCH_ATTEMPTS = 2;
@@ -338,7 +337,7 @@ export class MediaVault {
     }
   }
 
-  async #fetchOneRequest(url, externalSignal, { headers, cache, shortId, label, priority = 'high', queueKey = null }) {
+  async #fetchOneRequest(url, externalSignal, { headers, cache, priority = 'high', queueKey = null }) {
     let lastErr = null;
     for (let attempt = 1; attempt <= MAX_FETCH_ATTEMPTS; attempt++) {
       if (externalSignal.aborted) {
@@ -363,7 +362,6 @@ export class MediaVault {
         clearTimeout(stallTimer);
         stallTimer = setTimeout(() => {
           timedOut = true;
-          diagLog(`STALL ${shortId} (${label}) try=${attempt}`);
           attemptController.abort();
         }, FETCH_STALL_TIMEOUT_MS);
       };
@@ -381,7 +379,6 @@ export class MediaVault {
         }
         const response = await this.#fetch(url, fetchOpts);
         if (!response.ok && response.status !== 206) {
-          diagLog(`HTTP ${response.status} ${shortId} try=${attempt}`);
           throw new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
         }
 
@@ -430,7 +427,6 @@ export class MediaVault {
           : err instanceof DecryptionError
             ? err
             : new DecryptionError('Encrypted media asset could not be loaded.', 'FETCH_FAILED');
-        diagLog(`ERR-GET ${shortId} ${lastErr.code} (${label}) try=${attempt}`);
         if (attempt < MAX_FETCH_ATTEMPTS) {
           releaseSlot();
           await new Promise((r) => setTimeout(r, 300));
@@ -452,8 +448,7 @@ export class MediaVault {
    *  - Aborted or retried downloads preserve already-fetched chunks
    * Gracefully falls back to full 200 OK response when server does not serve 206 Partial Content.
    */
-  async #fetchVideoChunked(url, externalSignal, assetId, shortId, mimeType, priority) {
-    const tStart = performance.now();
+  async #fetchVideoChunked(url, externalSignal, assetId, mimeType, priority) {
     let partial = this.#partialAssets.get(assetId);
 
     if (!partial) {
@@ -461,8 +456,6 @@ export class MediaVault {
       const { response, bytes } = await this.#fetchOneRequest(url, externalSignal, {
         headers: { Range: `bytes=0-${VIDEO_RANGE_CHUNK_BYTES - 1}` },
         cache: 'no-store',
-        shortId,
-        label: 'c0',
         priority,
         queueKey: `asset:${assetId}`,
       });
@@ -479,7 +472,6 @@ export class MediaVault {
           total: bytes.byteLength,
           ratio: 1,
         });
-        diagLog(`GET ${shortId} ${Math.round(bytes.byteLength / 1024)}KB ${Math.round(performance.now() - tStart)}ms`);
         return bytes;
       }
 
@@ -532,8 +524,6 @@ export class MediaVault {
         const { response, bytes } = await this.#fetchOneRequest(url, externalSignal, {
           headers: { Range: `bytes=${start}-${end}` },
           cache: 'no-store',
-          shortId,
-          label: `c${Math.floor(start / VIDEO_RANGE_CHUNK_BYTES)}`,
           priority,
         });
 
@@ -572,25 +562,21 @@ export class MediaVault {
     }
     if (etagMismatch) {
       this.#partialAssets.delete(assetId);
-      return this.#fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType, priority);
+      return this.#fetchEncryptedBytesWithRetry(url, externalSignal, assetId, mimeType, priority);
     }
 
     const result = partial.buffer;
     this.#partialAssets.delete(assetId);
-    diagLog(`GET-RNG ${shortId} ${Math.round(result.byteLength / 1024)}KB ${Math.round(performance.now() - tStart)}ms`);
     return result;
   }
 
-  async #fetchEncryptedBytesWithRetry(url, externalSignal, assetId, shortId, mimeType, priority) {
+  async #fetchEncryptedBytesWithRetry(url, externalSignal, assetId, mimeType, priority) {
     if (mimeType.startsWith('video/')) {
-      return this.#fetchVideoChunked(url, externalSignal, assetId, shortId, mimeType, priority);
+      return this.#fetchVideoChunked(url, externalSignal, assetId, mimeType, priority);
     }
-    const tStart = performance.now();
     this.#notifyProgress(assetId, { phase: 'fetch', loaded: 0, total: 0, ratio: 0 });
     const { bytes } = await this.#fetchOneRequest(url, externalSignal, {
       cache: 'default',
-      shortId,
-      label: mimeType.split('/')[0],
       priority,
       queueKey: `asset:${assetId}`,
     });
@@ -600,7 +586,6 @@ export class MediaVault {
       total: bytes.byteLength,
       ratio: 1,
     });
-    diagLog(`GET ${shortId} ${Math.round(bytes.byteLength / 1024)}KB ${Math.round(performance.now() - tStart)}ms`);
     return bytes;
   }
 
@@ -658,7 +643,6 @@ export class MediaVault {
     const masterKey = this.#masterKey;
     const controller = new AbortController();
     this.#controllers.set(assetId, controller);
-    const shortId = assetId.slice(0, 8);
     const releasePriority = this.#trackPriority(priority);
 
     const promise = (async () => {
@@ -667,7 +651,6 @@ export class MediaVault {
           `${this.#basePath}/${assetId}.enc`,
           controller.signal,
           assetId,
-          shortId,
           mimeType,
           priority
         );
@@ -681,9 +664,7 @@ export class MediaVault {
           total: encryptedBytes.byteLength,
           ratio: 1,
         });
-        const tDec = performance.now();
         const plainBuffer = await decryptAssetBytes(encryptedBytes, masterKey, assetId);
-        diagLog(`DEC ${shortId} (${mimeType.split('/')[0]}) ${Math.round(performance.now() - tDec)}ms`);
 
         if (controller.signal.aborted || this.#disposed || this.#masterKey !== masterKey) {
           throw new DecryptionError('Media load cancelled.', 'ABORTED');
@@ -753,12 +734,10 @@ export class MediaVault {
     const masterKey = this.#masterKey;
     const controller = new AbortController();
     this.#streamControllers.set(key, controller);
-    const shortId = assetId.slice(0, 8);
     const releasePriority = this.#trackPriority(priority);
 
     const promise = (async () => {
       try {
-        const tStart = performance.now();
         const end = offset + byteLength - 1;
         // Bypass Chromium's sparse-range disk cache (cache: 'no-store') to eliminate same-URL
         // Range entry locking & stalls; MediaVault caches decrypted chunks in private RAM.
@@ -768,8 +747,6 @@ export class MediaVault {
           {
             headers: { Range: `bytes=${offset}-${end}` },
             cache: 'no-store',
-            shortId,
-            label: `s${chunkIndex}`,
             priority,
             queueKey,
           }
@@ -785,13 +762,8 @@ export class MediaVault {
           chunkEnc = bytes.subarray(offset, offset + byteLength);
         }
 
-        const tDec = performance.now();
         const plainBuffer = await decryptAssetBytes(chunkEnc, masterKey, assetId, chunkIndex);
         const plainBytes = new Uint8Array(plainBuffer);
-        diagLog(
-          `SEG ${shortId}#${chunkIndex} ${Math.round(chunkEnc.byteLength / 1024)}KB ` +
-          `${Math.round(performance.now() - tStart)}ms (dec ${Math.round(performance.now() - tDec)}ms)`
-        );
 
         if (controller.signal.aborted || this.#disposed || this.#masterKey !== masterKey) {
           plainBytes.fill(0);

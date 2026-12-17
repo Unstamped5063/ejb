@@ -39,15 +39,6 @@ export function createUnlockGate({ container, metadata, onSubmit }) {
 
   el.innerHTML = `
     <div class="unlock-card">
-      <div class="unlock-emblem" aria-hidden="true">
-        <span class="unlock-emblem-line"></span>
-        <svg class="unlock-emblem-mark" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2">
-          <path d="M12 2v20M2 12h20M4.93 4.93l14.14 14.14M19.07 4.93L4.93 19.07"/>
-          <circle cx="12" cy="12" r="2.2"/>
-        </svg>
-        <span class="unlock-emblem-line"></span>
-      </div>
-      <p class="unlock-eyebrow"></p>
       <h1 class="unlock-title"></h1>
       <p class="unlock-subtitle"></p>
       <form class="unlock-form" novalidate>
@@ -74,7 +65,7 @@ export function createUnlockGate({ container, metadata, onSubmit }) {
             >${EYE_SHOW_SVG}</button>
           </div>
           <button type="submit" class="unlock-button">
-            <span class="unlock-button-label">Open Card</span>
+            <span class="unlock-button-label">Open</span>
           </button>
         </div>
         <div class="unlock-progress-track" aria-hidden="true">
@@ -83,11 +74,9 @@ export function createUnlockGate({ container, metadata, onSubmit }) {
         <p class="unlock-status" role="status" aria-live="polite"></p>
         <p id="unlock-error-msg" class="unlock-error" role="alert" aria-live="assertive"></p>
       </form>
-      <p class="unlock-privacy-note">Decrypted privately in your browser · Never stored</p>
     </div>
   `;
 
-  const eyebrowEl = el.querySelector('.unlock-eyebrow');
   const titleEl = el.querySelector('.unlock-title');
   const subtitleEl = el.querySelector('.unlock-subtitle');
   const form = el.querySelector('.unlock-form');
@@ -98,9 +87,8 @@ export function createUnlockGate({ container, metadata, onSubmit }) {
   const statusEl = el.querySelector('.unlock-status');
   const errorEl = el.querySelector('.unlock-error');
 
-  eyebrowEl.textContent = metadata.eyebrow || 'Family Holiday Keepsake';
-  titleEl.textContent = metadata.title || 'Winter Wonderland';
-  subtitleEl.textContent = metadata.subtitle || 'Enter the family passphrase to open our card';
+  titleEl.textContent = metadata.title;
+  subtitleEl.textContent = metadata.subtitle;
 
   let busy = false;
   let passphraseVisible = false;
@@ -134,13 +122,13 @@ export function createUnlockGate({ container, metadata, onSubmit }) {
     form.classList.add('is-shaking');
   }
 
-  function setBusy(isBusy, label = 'Open Card') {
+  function setBusy(isBusy) {
     busy = isBusy;
     form.classList.toggle('is-busy', isBusy);
     input.disabled = isBusy;
     visibilityBtn.disabled = isBusy;
     button.disabled = isBusy;
-    buttonLabel.textContent = label;
+    buttonLabel.textContent = isBusy ? 'Unlocking…' : 'Open';
   }
 
   visibilityBtn.addEventListener('click', () => {
@@ -168,7 +156,7 @@ export function createUnlockGate({ container, metadata, onSubmit }) {
 
     clearError();
     setPassphraseVisible(false);
-    setBusy(true, 'Unlocking…');
+    setBusy(true);
     setStatus('Verifying passphrase…');
 
     // Yield one animation frame so the browser paints the progress state before Web Crypto runs
@@ -184,7 +172,7 @@ export function createUnlockGate({ container, metadata, onSubmit }) {
       el.inert = true;
     } catch (err) {
       input.value = '';
-      setBusy(false, 'Open Card');
+      setBusy(false);
       showError(mapUnlockError(err));
       input.focus();
     }

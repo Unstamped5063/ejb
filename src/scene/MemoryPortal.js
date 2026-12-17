@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { diagLog } from '../utils/diag.js';
 
 const PORTAL_VERTEX = /* glsl */ `
   varying vec2 vUv;
@@ -294,9 +293,8 @@ export class MemoryPortal {
           this.resolvedMediaUrl = mediaUrl;
           await this.loadImageTexture(mediaUrl, camera, focusDistance, maxAnisotropy, gen, viewportHeight, isMobile, priority);
         }
-      } catch (err) {
+      } catch {
         if (gen !== this.loadGen) return;
-        diagLog(`PORTAL-ERR #${this.sceneData.id} ${err?.code || err?.message || ''}`);
         // Reset to idle on transient fetch/decode errors so approaching the scene retries cleanly
         this.loadState = 'idle';
       } finally {
@@ -474,7 +472,6 @@ export class MemoryPortal {
           resolve();
           return;
         }
-        diagLog(`IMG-ERR #${this.sceneData.id}`);
         // Only fall back to DOM <img> if we have a valid resolved URL; otherwise reset to idle for retry
         if (this.resolvedMediaUrl && this.sceneData.mediaType !== 'video') {
           this.needsDomFallback = true;

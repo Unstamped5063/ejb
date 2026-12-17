@@ -24,9 +24,8 @@ function nativeMediaUrl(url, compact) {
 }
 
 const DEFAULT_PUBLIC_GATE_METADATA = Object.freeze({
-  eyebrow: 'Family Holiday Keepsake',
-  title: 'Winter Wonderland',
-  subtitle: 'Enter the family passphrase to open our card',
+  title: 'Happy Holidays',
+  subtitle: 'from the Landau Family',
 });
 
 export function createEncryptedDataSource({
@@ -53,7 +52,6 @@ export function createEncryptedDataSource({
 
     getGateMetadata() {
       return {
-        eyebrow: gateMetadata.eyebrow || DEFAULT_PUBLIC_GATE_METADATA.eyebrow,
         title: gateMetadata.title || DEFAULT_PUBLIC_GATE_METADATA.title,
         subtitle: gateMetadata.subtitle || DEFAULT_PUBLIC_GATE_METADATA.subtitle,
       };
@@ -75,7 +73,7 @@ export function createEncryptedDataSource({
         version: rawManifest.version || 1,
         year: rawManifest.year || null,
         title: rawManifest.title || DEFAULT_PUBLIC_GATE_METADATA.title,
-        eyebrow: rawManifest.eyebrow || DEFAULT_PUBLIC_GATE_METADATA.eyebrow,
+        eyebrow: rawManifest.eyebrow || '',
         subtitle: rawManifest.subtitle || '',
         mediaMode: rawManifest.mediaMode || (rawManifest.scenes?.[0]?.mediaUrl ? 'native' : 'encrypted'),
         isMockup: false,

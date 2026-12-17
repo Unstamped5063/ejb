@@ -4,7 +4,6 @@ import { createUnlockGate } from './ui/UnlockGate.js';
 import { createStoryHud } from './ui/StoryHud.js';
 import { createMediaOverlay } from './ui/VideoOverlay.js';
 import { createFallbackView } from './ui/FallbackView.js';
-import { initDiagnostics, diagLog } from './utils/diag.js';
 
 function canCreateWebGL() {
   try {
@@ -20,8 +19,8 @@ function init() {
   const app = document.getElementById('app');
   if (!app) return;
 
-  initDiagnostics();
   const dataSource = createEncryptedDataSource({ basePath: '/encrypted' });
+  const gateMetadata = dataSource.getGateMetadata();
   dataSource.prefetchManifest();
 
   let webglAvailable = false;
@@ -65,7 +64,6 @@ function init() {
     if (!currentManifest) return;
     teardownExperience();
     const { scenes, year } = currentManifest;
-    diagLog(`mode=2d webgl=${webglAvailable}`);
     fallbackView = createFallbackView({
       container: app,
       scenes,
@@ -100,7 +98,6 @@ function init() {
     });
     view.destroy();
     fallbackView = null;
-    diagLog('mode=3d');
 
     mediaOverlay = createMediaOverlay({
       container: app,
@@ -160,7 +157,7 @@ function init() {
     teardownExperience();
     currentManifest = null;
     dataSource.dispose();
-    document.title = 'Winter Wonderland';
+    document.title = gateMetadata.title;
   };
   window.addEventListener('pagehide', handleLeave);
   window.addEventListener('beforeunload', handleLeave);
@@ -169,13 +166,12 @@ function init() {
 
   createUnlockGate({
     container: app,
-    metadata: dataSource.getGateMetadata(),
+    metadata: gateMetadata,
     async onSubmit(passphrase, { setStatus }) {
       const manifest = await dataSource.unlock(passphrase);
       currentManifest = manifest;
       if (manifest.title) document.title = manifest.title;
-      diagLog(`unlock ${manifest.mediaMode}${manifest.mediaMode === 'native' ? ' original' : ''}`);
-      setStatus('Loading opening memory…');
+      setStatus('Loading card…');
       const first = manifest.scenes[0];
       if (first) {
         try {

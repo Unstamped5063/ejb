@@ -1,4 +1,3 @@
-import { diagLog } from '../utils/diag.js';
 import { attachStreamingVideo, canUseStreamingMse } from '../crypto/streamVideo.js';
 import { createNativeVideoPreload } from './nativeVideoPreload.js';
 
@@ -162,7 +161,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     }
   });
 
-  function wireVideoEvents(vid, boundScene = null) {
+  function wireVideoEvents(vid) {
     vid.addEventListener('click', () => {
       if (vid !== activeVideo || !vid.dataset.srcUrl) return;
       if (vid.paused) {
@@ -189,8 +188,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     });
 
     vid.addEventListener('loadedmetadata', () => {
-      const sid = boundScene ? boundScene.id : currentSceneId;
-      diagLog(`VID #${sid} meta ${vid.videoWidth}x${vid.videoHeight} rs=${vid.readyState}`);
       if (vid !== activeVideo || currentMode !== 'video') return;
       if (vid.videoWidth > 0 && vid.videoHeight > 0) {
         codecNotice.classList.remove('is-visible');
@@ -212,7 +209,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
 
     vid.addEventListener('playing', () => {
       if (vid !== activeVideo) return;
-      diagLog(`VID #${currentSceneId} playing muted=${vid.muted}`);
       clearTimeout(pillDelayTimer);
       mediaHasFrame = true;
       showPlayPrompt(false);
@@ -220,17 +216,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       decryptingPill.classList.remove('is-visible');
     });
 
-    vid.addEventListener('waiting', () => {
-      if (vid !== activeVideo) return;
-      if (currentMode === 'video' && isOverlayVisible) {
-        const bufEnd = vid.buffered.length > 0 ? vid.buffered.end(vid.buffered.length - 1).toFixed(1) : '0';
-        diagLog(`VID #${currentSceneId} waiting t=${vid.currentTime.toFixed(1)} buf=${bufEnd}`);
-      }
-    });
-
     vid.addEventListener('error', () => {
-      const sid = boundScene ? boundScene.id : currentSceneId;
-      diagLog(`VID #${sid} ERR code=${vid.error?.code || '?'} ${vid.error?.message || ''}`);
       if (vid !== activeVideo) return;
       clearTimeout(pillDelayTimer);
       frame.classList.remove('is-loading-blob');
@@ -251,7 +237,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     });
   }
 
-  wireVideoEvents(sharedVideo, null);
+  wireVideoEvents(sharedVideo);
 
   function markVideoFrameReady() {
     if (activeVideo.readyState >= 2 && activeVideo.videoWidth > 0) {
@@ -297,7 +283,7 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       vid.preload = 'auto';
       applyObjectPosition(vid, scene.objectPosition);
       frame.insertBefore(vid, fallbackImg);
-      wireVideoEvents(vid, scene);
+      wireVideoEvents(vid);
       nativePool.set(scene.id, { index, scene, video: vid });
     }
 
@@ -399,7 +385,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
         },
       }));
     } catch (err) {
-      diagLog(`BIND-ERR #${scene.id} ${err?.code || err?.message || ''}`);
       if (gen !== bindGen || currentSceneId !== scene.id) return;
       frame.classList.remove('is-loading-blob');
       decryptingPill.classList.remove('is-visible');
@@ -465,11 +450,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
       if (scene.posterUrl && !activeVideo.hasAttribute('poster')) activeVideo.poster = scene.posterUrl;
       if (activeVideo.error) activeVideo.load();
 
-      const bufEnd = activeVideo.buffered.length > 0
-        ? activeVideo.buffered.end(activeVideo.buffered.length - 1).toFixed(1)
-        : '0';
-      diagLog(`ACTIVATE-NAT #${scene.id} rs=${activeVideo.readyState} buf=${bufEnd}s`);
-
       frame.classList.remove('is-loading-blob');
       controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
       const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
@@ -510,7 +490,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     }
 
     if (scene.isNativeMedia && scene.mediaUrl) {
-      diagLog(`BIND-NAT #${scene.id}`);
       frame.classList.remove('is-loading-blob');
       controlsBar.style.display = scene.hasAudio ? 'flex' : 'none';
       const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
@@ -538,7 +517,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
         scene.hasCachedStreamChunk?.(0) &&
         (scene.stream.chunks.length < 2 || scene.hasCachedStreamChunk?.(1))
       );
-      diagLog(`BIND-MSE #${scene.id} c01Cached=${leadCached}`);
 
       const shouldTryUnmuted = scene.hasAudio && userPrefersSound && (!isTouchDevice() || userUnlockedAudio);
       sharedVideo.muted = !shouldTryUnmuted;
@@ -578,7 +556,6 @@ export function createMediaOverlay({ container, onAspectUpdated }) {
     }
 
     const alreadyDecrypted = Boolean(portal.resolvedVideoUrl);
-    diagLog(`BIND #${scene.id} cached=${alreadyDecrypted}`);
     if (!alreadyDecrypted) {
       controlsBar.style.display = 'none';
       frame.classList.add('is-loading-blob');

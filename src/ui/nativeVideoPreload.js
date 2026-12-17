@@ -1,5 +1,3 @@
-import { diagLog } from '../utils/diag.js';
-
 // Roughly one short clip's worth of reading time.
 const LOOKAHEAD = 6;
 const START_BUFFER_SECONDS = 3;
@@ -21,7 +19,6 @@ export function createNativeVideoPreload(entries, onPlayable) {
       if (!video.hasAttribute('src')) {
         video.dataset.srcUrl = scene.mediaUrl;
         video.src = scene.mediaUrl;
-        diagLog(`NAT-PRELOAD #${scene.id}`);
         return;
       }
       // canplaythrough is a prediction, not confirmation of a complete download.
@@ -29,7 +26,7 @@ export function createNativeVideoPreload(entries, onPlayable) {
     }
   }
 
-  for (const { index, scene, video } of entries) {
+  for (const { index, video } of entries) {
     const options = { signal: events.signal };
     const allowPlayback = () => {
       if (playable.has(video)) return;
@@ -43,7 +40,6 @@ export function createNativeVideoPreload(entries, onPlayable) {
       if (full || end >= START_BUFFER_SECONDS) allowPlayback();
       if (!full) return;
       complete.add(video);
-      diagLog(`NAT-READY #${scene.id} buf=${video.duration.toFixed(1)}s`);
       preload();
     };
     video.addEventListener('progress', check, options);

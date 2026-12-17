@@ -8,8 +8,6 @@
  * while yielding to high-priority visible photos whenever needed.
  */
 
-import { diagLog } from '../utils/diag.js';
-
 function getMediaSourceCtor() {
   if (typeof window === 'undefined') return null;
   return window.MediaSource || window.ManagedMediaSource || null;
@@ -106,7 +104,6 @@ export function attachStreamingVideo(
       try {
         sb = ms.addSourceBuffer(mimeCodec);
       } catch (err) {
-        diagLog(`MSE-SB-ERR #${scene.id} ${err?.message || ''}`);
         if (!cancelled && onError) onError(err);
         return;
       }
@@ -130,18 +127,15 @@ export function attachStreamingVideo(
 
           if (!firedReady && i >= initialReadyIndex) {
             firedReady = true;
-            diagLog(`MSE #${scene.id} ready (${i + 1}/${totalChunks} chunks buffered)`);
             if (onChunk0Ready) onChunk0Ready();
           }
         }
 
         if (!cancelled && ms.readyState === 'open' && !sb.updating) {
           ms.endOfStream();
-          diagLog(`MSE #${scene.id} complete (${totalChunks} chunks)`);
         }
       } catch (err) {
         if (cancelled || err?.code === 'ABORTED') return;
-        diagLog(`MSE-ERR #${scene.id} ${err?.code || err?.message || ''}`);
         if (onError) onError(err);
       }
     },

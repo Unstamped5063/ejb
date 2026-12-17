@@ -1,4 +1,3 @@
-import { diagLog } from '../utils/diag.js';
 import { attachStreamingVideo, canUseStreamingMse } from '../crypto/streamVideo.js';
 import { createNativeVideoPreload } from './nativeVideoPreload.js';
 
@@ -39,7 +38,6 @@ export function createFallbackView({
       try {
         await onSwitchTo3D();
       } catch {
-        diagLog('3D unavailable');
         btn3d.textContent = 'Retry 3D';
         btn3d.disabled = false;
       }
@@ -239,8 +237,7 @@ export function createFallbackView({
       if (item.scene.mediaType === 'video' && item.article.classList.contains('is-in-view')) {
         playItemVideo(item);
       }
-    } catch (err) {
-      diagLog(`2D-ERR #${item.scene.id} ${err?.code || err?.message || ''}`);
+    } catch {
       if (gen === item.gen) {
         item.state = 'idle';
         item.mediaWrap.classList.remove('is-loading');
@@ -397,13 +394,7 @@ export function createFallbackView({
       video.dataset.hasAudio = String(Boolean(scene.hasAudio));
       video.className = 'fallback-video';
       applyObjectPosition(video, scene.objectPosition);
-      video.addEventListener('playing', () => {
-        item.decryptingPill.classList.remove('is-visible');
-        diagLog(`2D #${scene.id} playing ${video.videoWidth}x${video.videoHeight}`);
-      });
-      video.addEventListener('waiting', () => {
-        diagLog(`2D #${scene.id} waiting t=${video.currentTime.toFixed(1)}`);
-      });
+      video.addEventListener('playing', () => item.decryptingPill.classList.remove('is-visible'));
       video.addEventListener('loadedmetadata', () => {
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           mediaWrap.style.setProperty('--media-aspect', String(video.videoWidth / video.videoHeight));

@@ -333,6 +333,7 @@ test('Production build keeps story and media paths out of the bundle and preserv
     'localStorage',
     'sessionStorage',
     'winter_lantern_mockup',
+    'diag-panel',
   ];
 
   // Dynamically check phrases from gitignored private-assets/story.json when present locally
